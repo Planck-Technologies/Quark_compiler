@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from src.gate import Gate, GateType
+from quark_compiler.gate import SPECS, Gate, GateType
 
 
 def test_valid_gate_creation() -> None:
@@ -207,13 +207,13 @@ def test_inverse():
 
     gate_s = Gate(GateType.S, target_qubits=(0,))
     inv_s = gate_s.inverse
-    assert inv_s.gate_type == GateType.RZ
-    assert math.isclose(inv_s.angle, -math.pi / 2)
+    assert inv_s.gate_type == GateType.SDG
+    assert inv_s.inverse == gate_s
 
     gate_t = Gate(GateType.T, target_qubits=(0,))
     inv_t = gate_t.inverse
-    assert inv_t.gate_type == GateType.RZ
-    assert math.isclose(inv_t.angle, -math.pi / 4)
+    assert inv_t.gate_type == GateType.TDG
+    assert inv_t.inverse == gate_t
 
     gate_rz = Gate(GateType.RZ, target_qubits=(0,), angle=math.pi / 3)
     inv_rz = gate_rz.inverse
@@ -267,13 +267,106 @@ def test_commutation_rules_extended():
     )
 
 
-def test_inverse_unsupported_gate_type() -> None:
-    """Tests that an unsupported gate type raises NotImplementedError when getting inverse."""
-    gate = Gate(GateType.X, target_qubits=(0,))
-    # Mock the internal state to an unsupported value
-    gate._gate_type = "UNSUPPORTED"
+def test_inverse_of_non_unitary_operations() -> None:
+    """Measurements and resets cannot be undone; a barrier is its own inverse."""
+    for gate in (Gate(GateType.MEASURE, (0,), clbit=0), Gate(GateType.RESET, (0,))):
+        with pytest.raises(NotImplementedError, match="Inverse not implemented"):
+            _ = gate.inverse
+    barrier = Gate(GateType.BARRIER, (0, 1))
+    assert barrier.inverse == barrier
 
-    with pytest.raises(
-        NotImplementedError, match="Inverse not implemented for UNSUPPORTED"
-    ):
-        _ = gate.inverse
+
+@pytest.mark.parametrize(
+    "arguments, error",
+    [
+        (("H", (0,)), TypeError),
+        ((GateType.H, 0), TypeError),
+        ((GateType.H, "01"), TypeError),
+        ((GateType.H, (0.5,)), TypeError),
+        ((GateType.H, (-1,)), ValueError),
+        ((GateType.H, (0, 1)), ValueError),
+        ((GateType.SWAP, (0,)), ValueError),
+        ((GateType.CNOT, (0,)), ValueError),
+        ((GateType.CU1, (0,), None, 0.5), ValueError),
+        ((GateType.CU1, (1,), (0,)), ValueError),
+        ((GateType.RZ, (0,), None, math.nan), ValueError),
+        ((GateType.RZ, (0,), None, math.inf), ValueError),
+        ((GateType.MEASURE, (0,)), ValueError),
+        ((GateType.MEASURE, (0,), None, None, -1), ValueError),
+        ((GateType.H, (0,), None, None, 0), ValueError),
+        ((GateType.BARRIER, (0,), (1,)), ValueError),
+    ],
+)
+def test_invalid_arguments(arguments, error) -> None:
+    with pytest.raises(error):
+        Gate(*arguments)
+
+
+def test_every_gate_type_has_a_spec() -> None:
+    assert set(SPECS) == set(GateType)
+
+
+@pytest.mark.parametrize(
+    "angle, expected", [(1e-3, False), (-1e-3, False), (1e-12, True), (-1e-12, True)]
+)
+def test_identity_tolerance(angle, expected) -> None:
+    assert Gate(GateType.RZ, (0,), angle=angle).is_identity is expected
+
+
+def test_controlled_rotation_period() -> None:
+    """A controlled 2*pi rotation is a Z on the control, not the identity."""
+    for gate_type in (GateType.RX, GateType.RY, GateType.RZ):
+        assert not Gate(gate_type, (1,), (0,), angle=2 * math.pi).is_identity
+        assert Gate(gate_type, (1,), (0,), angle=4 * math.pi).is_identity
+    assert Gate(GateType.CU1, (1,), (0,), angle=2 * math.pi).is_identity
+
+
+def test_equality_uses_angle_and_controls() -> None:
+    rz = Gate(GateType.RZ, (0,), angle=0.1)
+    assert rz != Gate(GateType.RZ, (0,), angle=0.2)
+    assert Gate(GateType.CNOT, (2,), (0,)) != Gate(GateType.CNOT, (2,), (1,))
+    assert "angle=0.1" in repr(rz)
+    assert "clbit=3" in repr(Gate(GateType.MEASURE, (0,), clbit=3))
+
+
+def test_merge_requires_same_controls() -> None:
+    gate = Gate(GateType.RX, (2,), (0,), angle=0.1)
+    with pytest.raises(ValueError, match="same qubits"):
+        gate.merge_with(Gate(GateType.RX, (2,), (1,), angle=0.1))
+    assert gate.merge_with(gate) == Gate(GateType.RX, (2,), (0,), angle=0.2)
+
+
+def test_merged_angle_stays_within_one_period() -> None:
+    gate = Gate(GateType.RZ, (0,), angle=1.5 * math.pi)
+    merged = gate.merge_with(gate)
+    assert merged is not None and math.isclose(merged.angle, math.pi)
+
+
+def test_values_are_normalized() -> None:
+    class Index:  # Like a numpy integer.
+        def __index__(self) -> int:
+            return 1
+
+    measure = Gate(GateType.MEASURE, (Index(),), clbit=Index())
+    assert measure == Gate(GateType.MEASURE, (1,), clbit=1)
+    assert type(measure.clbit) is int
+    assert type(Gate(GateType.RZ, (0,), angle=1).angle) is float
+
+
+def test_axis_errors_and_control_order() -> None:
+    a = Gate(GateType.CNOT, (2,), (0, 1))
+    assert a.merge_with(Gate(GateType.CNOT, (2,), (1, 0))) is None
+    with pytest.raises(ValueError, match="same qubits"):
+        Gate(GateType.CNOT, (1,), (0,)).merge_with(Gate(GateType.CNOT, (0,), (1,)))
+    h = Gate(GateType.H, (1,))
+    assert h.commutes_with(Gate(GateType.H, (1,), (0,)))
+    assert not Gate(GateType.RZ, (0,), angle=1e-7).is_identity
+
+
+@pytest.mark.parametrize("angle", [13.0, -50.0, 1e6, 1e22, -1e300])
+def test_large_angles_are_reduced_exactly(angle: float) -> None:
+    """Half the angle must stay the same rotation, as controlled gates need."""
+    reduced = Gate(GateType.RX, (1,), (0,), angle=angle).effective_angle
+    assert abs(reduced) <= 2 * math.pi
+    assert math.isclose(math.cos(reduced / 2), math.cos(angle / 2), abs_tol=1e-12)
+    assert math.isclose(math.sin(reduced / 2), math.sin(angle / 2), abs_tol=1e-12)

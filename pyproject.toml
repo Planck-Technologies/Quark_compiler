@@ -1,43 +1,40 @@
-[tool.ruff]
-# Target Python version
-target-version = "py310"
+[project]
+name = "quark-compiler"
+version = "0.1.0"
+description = "A small optimizing compiler for quantum circuits"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["networkx>=3.6.1"]
 
-# Exclude common directories
-exclude = [".git", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".venv"]
+[project.scripts]
+quark-compiler = "quark_compiler.__main__:main"
 
-[tool.ruff.lint]
-# Enable Pyflakes (F) and pycodestyle (E, W) codes by default
-select = ["E", "F", "W", "I", "N", "UP", "B", "A", "C4"]
-ignore = ["E203", "E501"]
-
-# Allow autofix for all enabled rules (when using --fix)
-fixable = ["ALL"]
-unfixable = []
-
-[tool.ruff.format]
-# Enable formatting configuration compatible with Black
-quote-style = "double"
-indent-style = "space"
-skip-magic-trailing-comma = false
-line-ending = "auto"
-
-[tool.ty]
-# Configuration for Astral's ty type checker
-
-[tool.ty.environment]
-python-version = "3.10"
-
-[tool.ty.src]
-include = ["src"]
-exclude = ["test"]
-# To enforce strict checks, rules can be configured in [tool.ty.rules] if needed.
-
-[tool.pytest.ini_options]
-testpaths = ["test"]
-pythonpath = "."
-addopts = "-v --cov=src --cov-report=term-missing"
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
-    "networkx>=3.6.1",
+    "pytest>=9.0",
+    "pytest-cov>=7.0",
+    "ruff>=0.14",
+    "ty>=0.0.1a20",
 ]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "A", "C4"]
+ignore = ["E203", "E501"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+addopts = "--cov=quark_compiler --cov-branch --cov-report=term-missing"
+pythonpath = ["test"]

@@ -1,8 +1,16 @@
 import math
 
-from src.circuit import Circuit
-from src.gate import Gate, GateType
-from src.optimizer import GateCancellationPass
+import pytest
+
+from quark_compiler.circuit import Circuit
+from quark_compiler.gate import Gate, GateType
+from quark_compiler.optimizer import (
+    GateCancellationPass,
+    HadamardConjugationPass,
+    NamedGatePass,
+    PassManager,
+)
+from quark_compiler.pipeline import optimize
 
 
 def test_baseline_optimizer_returns_copy() -> None:
@@ -156,18 +164,13 @@ def test_merging_cancellation_identity() -> None:
     assert optimized_circuit.gates == ()
 
 
-def test_commutation_merging() -> None:
-    """Test that mergeable gates commute past intermediate non-blocking gates."""
+def test_x_rotation_does_not_cross_cnot_control() -> None:
+    """Test that X and RX do not merge across the control line of a CNOT."""
     circ = Circuit(2)
     circ.add_gate(Gate(GateType.X, (0,)))
-    circ.add_gate(Gate(GateType.CNOT, (1,), (0,)))  # control on 0, target on 1
+    circ.add_gate(Gate(GateType.CNOT, (1,), (0,)))
     circ.add_gate(Gate(GateType.RX, (0,), angle=math.pi))
-    optimizer = GateCancellationPass()
-    optimizer.optimize(circ)
-    # X and RX on 0 should merge into identity (X = pi, RX(pi) = pi, sum = 2pi).
-    # Since X is on control line of CNOT, it doesn't normally commute, wait...
-    # Rule 4: Z-basis commute with control line. X does NOT commute with control line.
-    pass  # Wait, let's just make it a Z gate.
+    assert GateCancellationPass().optimize(circ).gates == circ.gates
 
 
 def test_commutation_merging_valid() -> None:
@@ -203,3 +206,182 @@ def test_commutation_merging_non_identity() -> None:
         for g in optimized_circuit.gates
     )
     assert any(g.gate_type == GateType.CNOT for g in optimized_circuit.gates)
+
+
+def _cancel(num_qubits: int, *gates: Gate) -> tuple[Gate, ...]:
+    return GateCancellationPass().optimize(Circuit(num_qubits, 1, gates)).gates
+
+
+def test_symmetric_gates_cancel_in_either_order() -> None:
+    assert _cancel(2, Gate(GateType.SWAP, (0, 1)), Gate(GateType.SWAP, (1, 0))) == ()
+    cu1 = Gate(GateType.CU1, (1,), (0,), angle=0.3)
+    assert _cancel(2, cu1, Gate(GateType.CU1, (0,), (1,), angle=-0.3)) == ()
+    (merged,) = _cancel(2, cu1, cu1)
+    assert merged == Gate(GateType.CU1, (1,), (0,), angle=0.6)
+
+
+def test_controlled_named_gates_merge_exactly() -> None:
+    """Controlled Z, S and T are controlled phases, not controlled RZ."""
+    (merged,) = _cancel(2, Gate(GateType.S, (1,), (0,)), Gate(GateType.T, (0,), (1,)))
+    assert merged.gate_type is GateType.CU1
+    assert math.isclose(merged.angle, 3 * math.pi / 4)
+    rz = Gate(GateType.RZ, (1,), (0,), angle=0.5)
+    assert len(_cancel(2, Gate(GateType.S, (1,), (0,)), rz)) == 2
+
+
+def test_lone_identity_is_removed() -> None:
+    assert _cancel(1, Gate(GateType.RZ, (0,), angle=2 * math.pi)) == ()
+
+
+def test_cnots_commute_through_shared_control_or_target() -> None:
+    a, b = Gate(GateType.CNOT, (1,), (0,)), Gate(GateType.CNOT, (2,), (0,))
+    assert _cancel(3, a, b, a) == (b,)
+    a, b = Gate(GateType.CNOT, (2,), (0,)), Gate(GateType.CNOT, (2,), (1,))
+    assert _cancel(3, a, b, a) == (b,)
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        Gate(GateType.BARRIER, (0,)),
+        Gate(GateType.RESET, (0,)),
+        Gate(GateType.MEASURE, (0,), clbit=0),
+    ],
+)
+def test_non_unitary_operations_block(blocker: Gate) -> None:
+    z, h = Gate(GateType.Z, (0,)), Gate(GateType.H, (0,))
+    assert _cancel(1, z, blocker, z) == (z, blocker, z)
+    assert _cancel(1, blocker, blocker) == (blocker, blocker)
+    circuit = Circuit(1, 1, [h, blocker, h, z, h, blocker, z])
+    assert optimize(circuit).gates == (h, blocker, Gate(GateType.X, (0,)), blocker, z)
+
+
+def test_irreducible_circuit_keeps_its_order() -> None:
+    gates = [
+        Gate(GateType.H, (0,)),
+        Gate(GateType.T, (0,)),
+        Gate(GateType.H, (1,)),
+        Gate(GateType.CNOT, (2,), (1,)),
+        Gate(GateType.H, (0,)),
+    ]
+    assert _cancel(3, *gates) == tuple(gates)
+
+
+@pytest.mark.parametrize("shape", ["hadamards", "alternating", "repeated"])
+def test_search_work_grows_linearly(shape, monkeypatch) -> None:
+    """Counts basis lookups, which unlike a time limit is deterministic."""
+    size = 1000
+    cnots = [Gate(GateType.CNOT, (t,), (0,)) for t in range(1, size + 1)]
+    if shape == "hadamards":
+        gates = [Gate(GateType.H, (t,)) for t in range(1, size + 1)] + cnots
+    elif shape == "alternating":
+        rz = Gate(GateType.RZ, (0,), angle=0.001)
+        gates = [g for cnot in cnots for g in (rz, cnot)]
+    else:
+        gates = cnots + cnots
+    calls = 0
+    original = Gate.basis
+
+    def counting(self, qubit):
+        nonlocal calls
+        calls += 1
+        return original(self, qubit)
+
+    monkeypatch.setattr(Gate, "basis", counting)
+    GateCancellationPass().optimize(Circuit(size + 1, gates=gates))
+    assert calls <= 2 * len(gates)
+
+
+def test_cancelling_a_blocker_exposes_the_gates_around_it() -> None:
+    z, h = Gate(GateType.Z, (0,)), Gate(GateType.H, (0,))
+    assert _cancel(1, z, h, z, z, h, z) == ()
+
+
+def test_pipeline_options() -> None:
+    cu1 = Gate(GateType.CU1, (1,), (0,), angle=math.pi / 2)
+    rz = Gate(GateType.RZ, (0,), angle=3 * math.pi / 4)
+    circuit = Circuit(2, gates=[cu1, rz])
+    assert optimize(circuit).gates == circuit.gates
+    lowered = optimize(circuit, decompose=True)
+    assert all(len(g.all_qubits) == 1 or g.gate_type is GateType.CNOT for g in lowered)
+    assert all(g.angle is None for g in optimize(circuit, clifford_t=True).gates[1:])
+
+
+def test_hadamard_conjugation() -> None:
+    h = Gate(GateType.H, (0,))
+    cases = {
+        Gate(GateType.X, (0,)): Gate(GateType.Z, (0,)),
+        Gate(GateType.Z, (0,)): Gate(GateType.X, (0,)),
+        Gate(GateType.Y, (0,)): Gate(GateType.Y, (0,)),
+        Gate(GateType.RX, (0,), angle=0.3): Gate(GateType.RZ, (0,), angle=0.3),
+        Gate(GateType.RZ, (0,), angle=0.3): Gate(GateType.RX, (0,), angle=0.3),
+        Gate(GateType.RY, (0,), angle=0.3): Gate(GateType.RY, (0,), angle=-0.3),
+    }
+    for middle, expected in cases.items():
+        circuit = Circuit(1, gates=[h, middle, h])
+        assert HadamardConjugationPass().optimize(circuit).gates == (expected,)
+    t = Circuit(1, gates=[h, Gate(GateType.T, (0,)), h])
+    assert HadamardConjugationPass().optimize(t) == t
+
+
+def test_hadamards_reverse_cnot() -> None:
+    both = [Gate(GateType.H, (0,)), Gate(GateType.H, (1,))]
+    cnot = Gate(GateType.CNOT, (1,), (0,))
+    circuit = Circuit(2, gates=[*both, cnot, *both])
+    reversed_cnot = Gate(GateType.CNOT, (0,), (1,))
+    assert HadamardConjugationPass().optimize(circuit).gates == (reversed_cnot,)
+    partial = Circuit(2, gates=[*both, cnot, both[0]])
+    assert HadamardConjugationPass().optimize(partial) == partial
+
+
+def test_named_gates() -> None:
+    def names(split: bool, k: int) -> list[str]:
+        rz = Gate(GateType.RZ, (0,), angle=k * math.pi / 4)
+        result = NamedGatePass(split).optimize(Circuit(1, gates=[rz]))
+        return [g.gate_type.value for g in result]
+
+    singles = {1: ["T"], 2: ["S"], 4: ["Z"], 6: ["SDG"], 7: ["TDG"], -1: ["TDG"]}
+    for k, expected in singles.items():
+        assert names(False, k) == names(True, k) == expected
+    assert names(False, 3) == names(False, 5) == ["RZ"]
+    assert names(True, 3) == ["S", "T"]
+    assert names(True, 5) == ["SDG", "TDG"]
+    for rotation, name in ((GateType.RX, GateType.X), (GateType.RY, GateType.Y)):
+        half_turn = Circuit(1, gates=[Gate(rotation, (0,), angle=math.pi)])
+        assert NamedGatePass().optimize(half_turn).gates == (Gate(name, (0,)),)
+    near = Circuit(1, gates=[Gate(GateType.RZ, (0,), angle=math.pi / 4 + 1e-6)])
+    assert NamedGatePass().optimize(near) == near
+    controlled = Circuit(2, gates=[Gate(GateType.RZ, (1,), (0,), angle=math.pi)])
+    assert NamedGatePass().optimize(controlled) == controlled
+
+
+def test_pass_manager_repeats_only_when_asked() -> None:
+    """The first round turns the inner H Z H into X, the second the outer H X H."""
+    h, z = Gate(GateType.H, (0,)), Gate(GateType.Z, (0,))
+    circuit = Circuit(1, gates=[h, h, z, h, h])
+    passes = [HadamardConjugationPass(), GateCancellationPass()]
+    x = Gate(GateType.X, (0,))
+    assert PassManager(passes).optimize(circuit).gates == (h, x, h)
+    assert PassManager(passes, repeat=True).optimize(circuit).gates == (z,)
+
+
+def test_hadamard_is_used_only_once() -> None:
+    """H X H X H has two overlapping matches, but the middle H is shared."""
+    h, x, z = (Gate(t, (0,)) for t in (GateType.H, GateType.X, GateType.Z))
+    circuit = Circuit(1, gates=[h, x, h, x, h])
+    assert HadamardConjugationPass().optimize(circuit).gates == (z, x, h)
+
+
+def test_gates_without_a_basis_block_each_other() -> None:
+    swap = Gate(GateType.SWAP, (0, 1))
+    for blocker in (Gate(GateType.BARRIER, (0, 1)), Gate(GateType.SWAP, (1, 2))):
+        assert _cancel(3, swap, blocker, swap) == (swap, blocker, swap)
+
+
+def test_pipeline_repeats_and_cancels() -> None:
+    h, z = Gate(GateType.H, (0,)), Gate(GateType.Z, (0,))
+    cnot = Gate(GateType.CNOT, (1,), (0,))
+    assert optimize(Circuit(2, gates=[cnot, cnot])).gates == ()
+    # The X only cancels once H Z H has been rewritten to X.
+    x = Gate(GateType.X, (0,))
+    assert optimize(Circuit(1, gates=[h, z, h, x])).gates == ()
