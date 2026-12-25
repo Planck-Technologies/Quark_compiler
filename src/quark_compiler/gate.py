@@ -1,7 +1,8 @@
 """Quantum gate definitions and the algebra the optimization passes rely on.
 
-Everything that is specific to one gate type lives in the `SPECS` table, so
-adding a gate means adding an enum member and one table entry.
+What a gate type does is described in the `SPECS` table. A new gate needs an enum
+member and a table entry, and possibly an inverse in `_INVERSE_TYPES` and a matrix
+in `simulator.gate_matrix`.
 """
 
 import enum

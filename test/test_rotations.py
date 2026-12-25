@@ -18,6 +18,7 @@ from quark_compiler.rotations import _Pauli, _Term, _Terms
 
 
 def _merge(num_qubits: int, *gates: Gate) -> tuple[Gate, ...]:
+    """Runs the rotation merging pass on some gates."""
     return RotationMergingPass().optimize(Circuit(num_qubits, 1, gates)).gates
 
 
@@ -43,10 +44,12 @@ def test_merges_equal_parities() -> None:
 
 
 def test_sign_flip_cancels() -> None:
+    """X between two T gates turns the second into its inverse."""
     assert _merge(1, T0, X0, T0) == (X0,)
 
 
 def test_anticommuting_rotation_blocks() -> None:
+    """Rotations do not merge across one about another axis."""
     gates = (T0, H0, T0, H0, T0)
     assert _merge(1, *gates) == gates
 
@@ -61,16 +64,19 @@ def test_anticommuting_rotation_blocks() -> None:
     ],
 )
 def test_opaque_operations_block(blocker: Gate) -> None:
+    """Rotations do not merge across operations they do not commute with."""
     rx = Gate(GateType.RX, (0,), angle=0.3)
     assert _merge(2, rx, blocker, rx) == (rx, blocker, rx)
 
 
 def test_diagonal_opaque_gate_does_not_block_diagonal_rotation() -> None:
+    """Z rotations pass a controlled phase."""
     cu1 = Gate(GateType.CU1, (1,), (0,), angle=0.3)
     assert len(_merge(2, T0, cu1, T0)) == 2
 
 
 def test_toffoli_pair_t_count() -> None:
+    """Two Toffolis cancel after decomposition."""
     toffoli = Gate(GateType.CNOT, (2,), (0, 1))
     circuit = Circuit(3, gates=[toffoli, toffoli])
     lowered = DecomposePass().optimize(circuit)
@@ -81,6 +87,7 @@ def test_toffoli_pair_t_count() -> None:
 
 
 def test_controlled_z_and_x_are_tracked_as_clifford() -> None:
+    """Controlled X and Z are followed, not treated as opaque."""
     cz = Gate(GateType.Z, (1,), (0,))
     cx = Gate(GateType.X, (1,), (0,))
     rx = Gate(GateType.RX, (0,), angle=0.3)
@@ -98,6 +105,7 @@ def test_removed_rotation_does_not_block() -> None:
 
 
 def test_block_index_matches_a_plain_scan() -> None:
+    """The index gives the same answers as checking every term."""
     rng = random.Random(0)
     for _ in range(20):
         terms, paulis = _Terms(), []
@@ -115,12 +123,13 @@ def test_block_index_matches_a_plain_scan() -> None:
             assert terms.commute_after(probe, start) == expected
 
 
-def test_index_skips_unrelated_rotations(monkeypatch) -> None:
+def test_index_skips_unrelated_rotations(monkeypatch: pytest.MonkeyPatch) -> None:
     """Layers on many qubits must not scan every rotation in between."""
     calls = 0
     original = _Pauli.commutes_with
 
-    def counting(self, other):
+    def counting(self: _Pauli, other: _Pauli) -> bool:
+        """Counts calls and forwards them."""
         nonlocal calls
         calls += 1
         return original(self, other)

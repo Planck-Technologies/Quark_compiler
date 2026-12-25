@@ -7,14 +7,17 @@ from quark_compiler.gate import Gate, GateType
 
 
 def _one(gate_type: GateType, qubit: int, angle: float | None = None) -> Gate:
+    """Builds an uncontrolled single-qubit gate."""
     return Gate(gate_type, (qubit,), angle=angle)
 
 
 def _cnot(control: int, target: int) -> Gate:
+    """Builds a CNOT."""
     return Gate(GateType.CNOT, (target,), (control,))
 
 
 def _controlled_phase(control: int, target: int, angle: float) -> list[Gate]:
+    """Controlled phase gate, exact up to global phase."""
     return [
         _one(GateType.RZ, control, angle / 2),
         *_controlled_rotation(GateType.RZ, control, target, angle),

@@ -28,6 +28,7 @@ class _Pauli:
         )
 
     def commutes_with(self, other: "_Pauli") -> bool:
+        """Whether the two operators commute. The alternative is a minus sign."""
         overlap = (self.x & other.z).bit_count() + (self.z & other.x).bit_count()
         return overlap % 2 == 0
 
@@ -40,6 +41,7 @@ class _Frame:
     """
 
     def __init__(self) -> None:
+        """Starts with the identity circuit."""
         self._images: dict[int, dict[str, _Pauli]] = {}
 
     def _on(self, qubit: int) -> dict[str, _Pauli]:
@@ -51,6 +53,7 @@ class _Frame:
         return images
 
     def image(self, qubit: int, axis: str) -> _Pauli:
+        """The image of X, Y or Z on a qubit."""
         images = self._on(qubit)
         if axis == "Y":  # Y = iXZ
             return images["X"].times(images["Z"], phase=1)
@@ -111,13 +114,16 @@ class _Terms:
     _FANOUT = 16
 
     def __init__(self) -> None:
+        """Starts without any terms."""
         self._terms: list[_Term] = []
         self._levels: list[list[tuple[int, int]]] = []
 
     def __len__(self) -> int:
+        """The number of terms, including removed ones."""
         return len(self._terms)
 
     def __getitem__(self, index: int) -> _Term:
+        """The term at an index."""
         return self._terms[index]
 
     def append(self, term: _Term) -> None:
@@ -142,6 +148,7 @@ class _Terms:
             level += 1
 
     def _union_below(self, level: int) -> tuple[int, int]:
+        """The union of the X and Z parts of everything on the level below."""
         x = z = 0
         if level:
             for below_x, below_z in self._levels[level - 1]:
