@@ -68,7 +68,7 @@ class Circuit:
         """
         if max(gate.all_qubits) >= self._num_qubits:
             raise IndexError("Qubit index out of bounds")
-        if gate.clbit is not None and gate.clbit >= self._num_clbits:
+        if max(gate.all_clbits, default=-1) >= self._num_clbits:
             raise IndexError("Classical bit index out of bounds")
         self._gates.append(gate)
 
@@ -80,7 +80,8 @@ class Circuit:
         """Returns the circuit that undoes this one.
 
         Raises:
-            NotImplementedError: If the circuit measures or resets a qubit.
+            NotImplementedError: If the circuit has a measurement, a reset or a
+                conditional gate.
         """
         return self.with_gates(gate.inverse for gate in reversed(self._gates))
 
@@ -91,35 +92,67 @@ class Circuit:
     def depth(self) -> int:
         """The number of layers when gates on disjoint qubits run in parallel.
 
-        Barriers align the qubits they cover but do not add a layer.
+        Barriers align the qubits they cover but do not add a layer. A conditional
+        gate comes after the measurements that it depends on.
         """
         layers: dict[int, int] = {}
+        # The latest layer that writes and that reads each classical bit.
+        written: dict[int, int] = {}
+        read: dict[int, int] = {}
         for gate in self._gates:
             layer = max(layers.get(q, 0) for q in gate.all_qubits)
+            for clbit in gate.read_clbits:
+                layer = max(layer, written.get(clbit, 0))
+            target = gate.written_clbit
+            if target is not None:
+                layer = max(layer, written.get(target, 0), read.get(target, 0))
             if gate.gate_type is not GateType.BARRIER:
                 layer += 1
             for qubit in gate.all_qubits:
                 layers[qubit] = layer
+            for clbit in gate.read_clbits:
+                read[clbit] = max(read.get(clbit, 0), layer)
+            if target is not None:
+                written[target] = layer
         return max(layers.values(), default=0)
 
     def to_dag(self) -> nx.DiGraph:
         """Converts the circuit into a graph of gate dependencies.
 
         Returns:
-            A networkx.DiGraph where nodes are unique (idx, gate) tuples and each
-            edge's "qubits" attribute is the set of qubit wires it carries.
+            A networkx.DiGraph where nodes are unique (idx, gate) tuples. Each
+            edge has the attributes "qubits" and "clbits", which are the sets of
+            qubits and of classical bits that connect the two gates.
         """
         dag = nx.DiGraph()
         last_on_wire: dict[int, tuple[int, Gate]] = {}
+        writers: dict[int, tuple[int, Gate]] = {}
+        readers: dict[int, list[tuple[int, Gate]]] = {}
+
+        def connect(
+            previous: tuple[int, Gate] | None, node: tuple[int, Gate], kind: str, i: int
+        ) -> None:
+            """Records that a node depends on a previous one because of a bit."""
+            if previous is None or previous == node:
+                return
+            if not dag.has_edge(previous, node):
+                dag.add_edge(previous, node, qubits=set(), clbits=set())
+            dag[previous][node][kind].add(i)
+
         for node in enumerate(self._gates):
             dag.add_node(node)
-            for qubit in node[1].all_qubits:
-                previous = last_on_wire.get(qubit)
-                if previous is not None:
-                    if not dag.has_edge(previous, node):
-                        dag.add_edge(previous, node, qubits=set())
-                    dag[previous][node]["qubits"].add(qubit)
+            gate = node[1]
+            for qubit in gate.all_qubits:
+                connect(last_on_wire.get(qubit), node, "qubits", qubit)
                 last_on_wire[qubit] = node
+            for clbit in gate.read_clbits:
+                connect(writers.get(clbit), node, "clbits", clbit)
+                readers.setdefault(clbit, []).append(node)
+            target = gate.written_clbit
+            if target is not None:
+                for previous in (writers.get(target), *readers.pop(target, ())):
+                    connect(previous, node, "clbits", target)
+                writers[target] = node
         return dag
 
     def __len__(self) -> int:

@@ -13,7 +13,7 @@ from quark_compiler.qasm import from_qasm, to_qasm
 
 def _summary(circuit: Circuit) -> str:
     """One line with the size of a circuit."""
-    two_qubit = sum(len(g.all_qubits) > 1 and g.is_unitary for g in circuit)
+    two_qubit = sum(len(g.all_qubits) > 1 and g.operation.is_unitary for g in circuit)
     return (
         f"{len(circuit)} operations, {two_qubit} multi-qubit, depth {circuit.depth()}"
     )
@@ -65,6 +65,11 @@ def main(argv: list[str] | None = None) -> int:
         help="replace all rotations by Clifford+T gates within this total error",
     )
     parser.add_argument(
+        "--results-only",
+        action="store_true",
+        help="also remove gates that cannot change any measurement result",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=1,
@@ -84,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             merge_rotations=args.merge_rotations,
             block_size=args.block_size,
             precision=args.precision,
+            results_only=args.results_only,
             workers=args.workers,
         )
         text = to_qasm(result)

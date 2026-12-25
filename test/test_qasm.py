@@ -167,7 +167,14 @@ def test_composite_gates() -> None:
         ("rz(1 q[0];", "unclosed"),
         ("h q[0]", "expected ';'"),
         ("h q[0]; $", "unexpected character"),
-        ("if (c==1) x q[0];", "not supported"),
+        ("if (c==1) barrier q;", "cannot be conditional"),
+        ("if (c==1) if (c==1) x q[0];", "cannot be conditional"),
+        ("if (q==1) x q[0];", "unknown classical register"),
+        ("if (c=1) x q[0];", "unexpected character"),
+        ("if (c==-1) x q[0];", "expected an integer"),
+        ("if (c==1) measure q -> c;", "its own measurements"),
+        ("creg e[0]; if (e==0) x q[0];", "conditions need"),
+        ("creg e[1001]; if (e==0) x q[0];", "conditions need"),
         ("opaque g a;", "not supported"),
         ("qreg q[1];", "already defined"),
         ("measure q -> c[0];", "same size"),
@@ -204,6 +211,10 @@ def test_expansion_is_limited(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(QasmError, match="operations"):
         _parse(doubling + "g39 q[0];")
+    for statement in ("reset q;", "barrier q;", "measure q -> c;"):
+        assert len(_parse(statement * 10)) > 0
+        with pytest.raises(QasmError, match="operations"):
+            _parse(statement * 400)
     nested = "gate g0 a { h a; }" + "".join(
         f"gate g{i} a {{ g{i - 1} a; }}" for i in range(1, 200)
     )

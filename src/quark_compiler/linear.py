@@ -166,15 +166,11 @@ def _split_into_layers(gates: Sequence[Gate]) -> list[_Layer]:
     layers: list[_Layer] = []
     # The layer that each wire has reached, and the basis that the other gates of
     # that layer share on this wire, or "" if there is none. Classical bits are
-    # wires as well, so that measurements into the same bit stay in order.
+    # wires as well, so that measurements and conditions stay in order.
     reached: dict[int, int] = {}
     shared: dict[int, str] = {}
     for position, gate in enumerate(gates):
-        wires = (
-            [*gate.all_qubits]
-            if gate.clbit is None
-            else [*gate.all_qubits, ~gate.clbit]
-        )
+        wires = [*gate.all_qubits, *(~clbit for clbit in gate.all_clbits)]
         bases = {
             wire: (gate.basis(wire) if wire >= 0 else None) or "" for wire in wires
         }
@@ -225,7 +221,7 @@ def _restore_order(chunks: Sequence[tuple[int, Sequence[Gate]]]) -> list[Gate]:
     last: dict[int, int] = {}
     for i, (_, gates) in enumerate(chunks):
         wires = {q for gate in gates for q in gate.all_qubits}
-        wires |= {~gate.clbit for gate in gates if gate.clbit is not None}
+        wires |= {~clbit for gate in gates for clbit in gate.all_clbits}
         for wire in wires:
             previous = last.get(wire)
             if previous is not None and i not in followers[previous]:

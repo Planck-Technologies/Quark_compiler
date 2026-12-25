@@ -131,7 +131,7 @@ def find_files(paths: list[Path]) -> list[tuple[str, Path]]:
 
 def statistics(circuit: Circuit) -> tuple[int, int, int, int]:
     """Gates, multi-qubit gates, non-Clifford rotations and depth."""
-    gates = [g for g in circuit if g.is_unitary]
+    gates = [g.operation for g in circuit if g.operation.is_unitary]
     multi = sum(len(g.all_qubits) > 1 for g in gates)
     rotations = [g.rotation[1] for g in gates if g.rotation is not None]
     non_clifford = sum(
@@ -152,14 +152,15 @@ def measure(source: Circuit | Path, results: Connection) -> None:
             source = from_qasm(source.read_text(encoding="utf-8"))
         lowered = DecomposePass().optimize(source)
         results.send("/".join(map(str, statistics(lowered))))
-        # Passes do not move gates across measurements and resets, so the
-        # circuits have to stay equivalent without them.
+        # Passes do not move gates across measurements, resets and conditional
+        # gates, so the circuits have to stay equivalent without them.
         unitary = lowered.with_gates(g for g in lowered if g.is_unitary)
         small = source.num_qubits <= 8 and len(lowered) <= 2000
         for everything in (False, True):
             start = time.perf_counter()
             result = optimize(
-                lowered,
+                source,
+                decompose=True,
                 merge_rotations=everything,
                 block_size=3 if everything else 1,
             )

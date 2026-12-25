@@ -1,7 +1,7 @@
 """OpenQASM 2.0 import and export.
 
 Supported: registers, the common qelib1 gates, user-defined gates, measure,
-reset, barrier and register broadcasting. `if` and `opaque` are rejected.
+reset, barrier, `if` and register broadcasting. `opaque` is rejected.
 Single-qubit gates are imported up to global phase.
 """
 
@@ -12,12 +12,13 @@ from dataclasses import dataclass
 from typing import NoReturn
 
 from quark_compiler.circuit import Circuit
-from quark_compiler.gate import SPECS, Gate, GateType
+from quark_compiler.gate import SPECS, Condition, Gate, GateType
 
 # Limits that keep a small malicious file from exhausting time or memory.
 _MAX_EXPANSION_DEPTH = 100
 _MAX_REGISTER_SIZE = 1_000_000
 _MAX_OPERATIONS = 5_000_000
+_MAX_CONDITION_BITS = 1000
 
 _TOKEN = re.compile(
     r"""(?P<skip>\s+|//[^\n]*)
@@ -72,6 +73,9 @@ _EXPORT_NAMES |= {
 
 # Other names for the gates above.
 _ALIASES = {"CX": "cx", "p": "rz", "u1": "rz", "cp": "cu1"}
+
+# Statements that `if` cannot be applied to.
+_NOT_CONDITIONAL = {"if", "include", "qreg", "creg", "gate", "opaque", "barrier"}
 
 # Gates that need several operations: name -> (parameters, qubits).
 _COMPOSITE = {
@@ -344,12 +348,12 @@ class _Parser:
             self._fail(token, f"expected a name, got {token.text!r}")
         return token
 
-    def _integer(self) -> int:
+    def _integer(self, max_digits: int = 9) -> int:
         """Consumes a non-negative integer."""
         token = self._next()
         if token.kind != "number" or not token.text.isdigit():
             self._fail(token, f"expected an integer, got {token.text!r}")
-        if len(token.text) > 9:
+        if len(token.text) > max_digits:
             self._fail(token, "integer is too large")
         return int(token.text)
 
@@ -360,12 +364,20 @@ class _Parser:
             names.append(self._name())
         return names
 
+    def _count_operations(self, token: _Token, count: int = 1) -> None:
+        """Limits the total number of operations."""
+        self._operations += count
+        if self._operations > _MAX_OPERATIONS:
+            self._fail(token, f"more than {_MAX_OPERATIONS} operations")
+
     # Statements
 
     def _statement(self) -> None:
         """Parses one statement."""
         token = self._name()
         match token.text:
+            case "if":
+                self._conditional(token)
             case "include":
                 if self._next().text != '"qelib1.inc"':
                     self._fail(token, 'only "qelib1.inc" can be included')
@@ -376,18 +388,57 @@ class _Parser:
                 self._register(self._cregs)
             case "gate":
                 self._definition()
+            case "barrier":
+                self._barrier(token)
+            case "opaque" | "OPENQASM":
+                self._fail(token, f"{token.text!r} is not supported here")
+            case _:
+                self._operation(token)
+
+    def _operation(self, token: _Token) -> None:
+        """Parses a statement that can be conditional."""
+        match token.text:
             case "measure":
                 self._measure(token)
             case "reset":
-                for qubit in self._argument(self._qregs):
-                    self._gates.append(Gate(GateType.RESET, (qubit,)))
+                qubits = self._argument(self._qregs)
                 self._expect(";")
-            case "barrier":
-                self._barrier(token)
-            case "if" | "opaque" | "OPENQASM":
-                self._fail(token, f"{token.text!r} is not supported here")
+                self._count_operations(token, len(qubits))
+                self._gates.extend(Gate(GateType.RESET, (q,)) for q in qubits)
             case _:
                 self._application(token)
+
+    def _conditional(self, token: _Token) -> None:
+        """Parses `(creg == value) operation;` after `if`."""
+        self._expect("(")
+        name = self._name()
+        register = self._cregs.get(name.text)
+        if register is None:
+            self._fail(name, f"unknown classical register {name.text!r}")
+        if not 0 < len(register) <= _MAX_CONDITION_BITS:
+            self._fail(name, f"conditions need 1 to {_MAX_CONDITION_BITS} bits")
+        self._expect("==")
+        value = self._integer(max_digits=_MAX_CONDITION_BITS)
+        self._expect(")")
+        operation = self._name()
+        if operation.text in _NOT_CONDITIONAL:
+            self._fail(operation, f"{operation.text!r} cannot be conditional")
+        start = len(self._gates)
+        self._operation(operation)
+        gates = self._gates[start:]
+        del self._gates[start:]
+        if value.bit_length() > len(register):
+            return  # The register can never have this value.
+        if any(gate.clbit in register for gate in gates[:-1]):
+            # The first results would change the condition for the others.
+            self._fail(token, "a condition on several of its own measurements")
+        condition = Condition(register, value)
+        self._gates.extend(
+            gate
+            if gate.gate_type is GateType.BARRIER
+            else gate.conditioned_on(condition)
+            for gate in gates
+        )
 
     def _register(self, registers: dict[str, range]) -> None:
         """Parses a register declaration after its keyword."""
@@ -433,6 +484,7 @@ class _Parser:
         self._expect(";")
         if len(source) != len(destination):
             self._fail(token, "measure needs registers of the same size")
+        self._count_operations(token, len(source))
         for qubit, clbit in zip(source, destination, strict=True):
             self._gates.append(Gate(GateType.MEASURE, (qubit,), clbit=clbit))
 
@@ -441,6 +493,7 @@ class _Parser:
         qubits = tuple(q for argument in self._arguments() for q in argument)
         if len(set(qubits)) != len(qubits):
             self._fail(token, "repeated qubit")
+        self._count_operations(token, len(qubits))
         if qubits:
             self._gates.append(Gate(GateType.BARRIER, qubits))
 
@@ -536,9 +589,7 @@ class _Parser:
         depth: int = 0,
     ) -> None:
         """Appends the gates for one operation whose arguments were checked."""
-        self._operations += 1
-        if self._operations > _MAX_OPERATIONS:
-            self._fail(name, f"more than {_MAX_OPERATIONS} operations")
+        self._count_operations(name)
         if definition is None:
             self._apply_builtin(
                 _ALIASES.get(name.text, name.text), parameters, tuple(qubits)
@@ -588,11 +639,48 @@ def from_qasm(source: str) -> Circuit:
     return _Parser(source).parse()
 
 
-def _export_gate(gate: Gate) -> str:
+class _ClassicalNames:
+    """Divides the classical bits into registers and names them.
+
+    OpenQASM 2.0 can only compare whole registers, so every condition needs one.
+    """
+
+    def __init__(self, circuit: Circuit) -> None:
+        """Finds the registers.
+
+        Raises:
+            QasmError: If two conditions use bits that overlap but are not equal.
+        """
+        compared = {gate.condition.clbits for gate in circuit if gate.condition}
+        registers: list[range] = []
+        end = 0
+        for register in sorted(compared, key=lambda bits: (bits.start, bits.stop)):
+            if register.start < end:
+                raise QasmError("conditions on overlapping bits cannot be exported")
+            if register.start > end:
+                registers.append(range(end, register.start))
+            registers.append(register)
+            end = register.stop
+        if end < circuit.num_clbits:
+            registers.append(range(end, circuit.num_clbits))
+        single = len(registers) == 1
+        self.registers = {
+            register: "c" if single else f"c{i}" for i, register in enumerate(registers)
+        }
+        self.bits = [
+            f"{name}[{i}]" for r, name in self.registers.items() for i in range(len(r))
+        ]
+
+
+def _export_gate(gate: Gate, names: _ClassicalNames) -> str:
     """Writes one gate as an OpenQASM statement."""
+    if gate.condition is not None:
+        register = names.registers[gate.condition.clbits]
+        operation = _export_gate(gate.operation, names)
+        return f"if({register}=={gate.condition.value}) {operation}"
     qubits = ", ".join(f"q[{q}]" for q in (*gate.controls, *gate.target_qubits))
-    if gate.gate_type is GateType.MEASURE:
-        return f"measure {qubits} -> c[{gate.clbit}];"
+    if gate.clbit is not None:
+        return f"measure {qubits} -> {names.bits[gate.clbit]};"
     if not gate.is_unitary:
         return f"{gate.gate_type.value.lower()} {qubits};"
     name = _EXPORT_NAMES.get((gate.gate_type, len(gate.controls)))
@@ -611,12 +699,13 @@ def to_qasm(circuit: Circuit) -> str:
         circuit: The circuit to export.
 
     Raises:
-        QasmError: If a gate cannot be written with qelib1 gates.
+        QasmError: If a gate cannot be written with qelib1 gates, or if conditions
+            use overlapping parts of the classical bits.
     """
     lines = ["OPENQASM 2.0;", 'include "qelib1.inc";']
     if circuit.num_qubits:
         lines.append(f"qreg q[{circuit.num_qubits}];")
-    if circuit.num_clbits:
-        lines.append(f"creg c[{circuit.num_clbits}];")
-    lines.extend(_export_gate(gate) for gate in circuit)
+    names = _ClassicalNames(circuit)
+    lines.extend(f"creg {name}[{len(r)}];" for r, name in names.registers.items())
+    lines.extend(_export_gate(gate, names) for gate in circuit)
     return "\n".join(lines) + "\n"

@@ -8,6 +8,7 @@ in `simulator.gate_matrix`.
 import enum
 import math
 import operator
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 ANGLE_TOLERANCE = 1e-10
@@ -33,6 +34,7 @@ class GateType(enum.Enum):
     MEASURE = "MEASURE"
     RESET = "RESET"
     BARRIER = "BARRIER"
+    IF = "IF"
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,7 @@ class GateSpec:
             Such gates treat controls and target symmetrically when controlled.
         num_targets: Required number of targets, or None for any number.
         needs_control: Whether at least one control is required.
-        unitary: False for measurements, resets and barriers.
+        unitary: False for measurements, resets, barriers and conditional gates.
     """
 
     axis: str | None = None
@@ -80,6 +82,7 @@ SPECS: dict[GateType, GateSpec] = {
     GateType.MEASURE: GateSpec(unitary=False),
     GateType.RESET: GateSpec(unitary=False),
     GateType.BARRIER: GateSpec(unitary=False, num_targets=None),
+    GateType.IF: GateSpec(unitary=False, num_targets=None),
 }
 
 _ROTATION_FOR_AXIS = {"X": GateType.RX, "Y": GateType.RY, "Z": GateType.RZ}
@@ -114,6 +117,34 @@ def _as_qubits(qubits: object, role: str) -> tuple[int, ...]:
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class Condition:
+    """A comparison of neighboring classical bits with a number.
+
+    Attributes:
+        clbits: The bits to compare, with the lowest bit first.
+        value: The number that they have to hold.
+
+    Raises:
+        TypeError: If the bits are not a range or the value is not an integer.
+        ValueError: If the bits do not exist or cannot hold the value.
+    """
+
+    clbits: range
+    value: int
+
+    def __post_init__(self) -> None:
+        """Validates the fields."""
+        if not isinstance(self.clbits, range):
+            raise TypeError(f"clbits must be a range, got {self.clbits!r}")
+        if not self.clbits or self.clbits.step != 1 or self.clbits.start < 0:
+            raise ValueError(f"Invalid classical bits {self.clbits}")
+        value = operator.index(self.value)
+        if value < 0 or value.bit_length() > len(self.clbits):
+            raise ValueError(f"{len(self.clbits)} bit(s) cannot hold {value}")
+        object.__setattr__(self, "value", value)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Gate:
     """A single, immutable operation in a circuit.
@@ -125,6 +156,8 @@ class Gate:
         angle: Rotation angle in radians. Required for RZ, RX, RY and CU1 and
             rejected for every other type.
         clbit: Classical bit that receives the result. MEASURE only.
+        condition: When to apply the body. IF only, see `conditioned_on`.
+        body: The operation that is applied if the condition holds. IF only.
         all_qubits: All target and control qubits.
 
     Raises:
@@ -137,6 +170,8 @@ class Gate:
     control_qubits: tuple[int, ...] | None = ()
     angle: float | None = None
     clbit: int | None = None
+    condition: Condition | None = None
+    body: "Gate | None" = None
     all_qubits: frozenset[int] = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -181,6 +216,16 @@ class Gate:
         elif self.clbit is not None:
             raise ValueError(f"{name} does not accept a classical bit.")
 
+        if self.gate_type is GateType.IF:
+            if self.condition is None or self.body is None:
+                raise ValueError("IF requires a condition and a body.")
+            if self.body.gate_type in {GateType.IF, GateType.BARRIER}:
+                raise ValueError(f"{self.body.gate_type.value} cannot be conditional.")
+            if targets != self.body.target_qubits + self.body.controls:
+                raise ValueError("IF must have the same qubits as its body.")
+        elif self.condition is not None or self.body is not None:
+            raise ValueError(f"{name} does not accept a condition or a body.")
+
         object.__setattr__(self, "target_qubits", targets)
         object.__setattr__(self, "control_qubits", controls)
         object.__setattr__(self, "all_qubits", qubits)
@@ -197,8 +242,35 @@ class Gate:
 
     @property
     def is_unitary(self) -> bool:
-        """Whether this is a gate rather than a measurement, reset or barrier."""
+        """Whether this is a gate rather than a measurement, reset or barrier.
+
+        False for conditional gates, so that they are only optimized by passes
+        that know about them.
+        """
         return self.spec.unitary
+
+    @property
+    def operation(self) -> "Gate":
+        """What this gate does if its condition holds. Usually the gate itself."""
+        return self.body or self
+
+    @property
+    def read_clbits(self) -> range:
+        """The classical bits this operation depends on."""
+        return self.condition.clbits if self.condition is not None else range(0)
+
+    @property
+    def written_clbit(self) -> int | None:
+        """The classical bit this operation can change."""
+        return self.operation.clbit
+
+    @property
+    def all_clbits(self) -> frozenset[int]:
+        """The classical bits this operation reads or writes."""
+        written = self.written_clbit
+        return frozenset(
+            self.read_clbits if written is None else (*self.read_clbits, written)
+        )
 
     @property
     def is_self_inverse(self) -> bool:
@@ -245,6 +317,8 @@ class Gate:
 
         Non-parametric gates are never the identity.
         """
+        if self.body is not None:
+            return self.body.is_identity
         angle = self.effective_angle
         if self.angle is None or angle is None:
             return False
@@ -257,7 +331,7 @@ class Gate:
         A barrier is its own inverse.
 
         Raises:
-            NotImplementedError: For measurements and resets.
+            NotImplementedError: For measurements, resets and conditional gates.
         """
         if self.is_self_inverse or self.gate_type is GateType.BARRIER:
             return self
@@ -268,6 +342,31 @@ class Gate:
         if self.angle is not None:
             return Gate(self.gate_type, self.target_qubits, self.controls, -self.angle)
         return Gate(_INVERSE_TYPES[self.gate_type], self.target_qubits, self.controls)
+
+    def conditioned_on(self, condition: Condition) -> "Gate":
+        """This operation, applied only if a classical condition holds.
+
+        Args:
+            condition: The condition, which is checked before the operation.
+
+        Raises:
+            ValueError: If this is a barrier or already conditional.
+        """
+        qubits = self.target_qubits + self.controls
+        return Gate(GateType.IF, qubits, condition=condition, body=self)
+
+    def rewrite(self, rule: "Callable[[Gate], Iterable[Gate]]") -> "list[Gate]":
+        """Replaces this gate by others, which keep its condition if it has one.
+
+        Args:
+            rule: Returns gates that are equivalent to a gate without a condition,
+                up to global phase.
+        """
+        if self.body is None or self.condition is None:
+            return list(rule(self))
+        # The global phase then depends on the classical bits, but not on any
+        # qubit, so it still cannot be observed.
+        return [gate.conditioned_on(self.condition) for gate in rule(self.body)]
 
     def basis(self, qubit: int) -> str | None:
         """The basis in which this gate is diagonal on one of its qubits.
@@ -284,8 +383,9 @@ class Gate:
         """Whether this gate is known to commute with another.
 
         Gates commute if they share no qubits, if they are the same operation,
-        or if both are diagonal in the same basis on every shared qubit. The
-        rule is sound but not complete: False means "not known to commute".
+        or if both are diagonal in the same basis on every shared qubit. An
+        operation never commutes with one that writes a classical bit it uses.
+        The rule is sound but not complete: False means "not known to commute".
 
         Args:
             other: The other gate.
@@ -293,6 +393,11 @@ class Gate:
         Returns:
             True if the order of the two gates does not matter.
         """
+        if (
+            self.written_clbit in other.all_clbits
+            or other.written_clbit in self.all_clbits
+        ):
+            return False
         shared = self.all_qubits & other.all_qubits
         if not shared:
             return True
@@ -385,6 +490,10 @@ class Gate:
 
     def __repr__(self) -> str:
         """A compact, readable description of the gate."""
+        if self.condition is not None:
+            bits = self.condition.clbits
+            test = f"c[{bits.start}:{bits.stop}] == {self.condition.value}"
+            return f"Gate(IF, {test}, {self.body!r})"
         parts = [self.gate_type.value, f"targets={list(self.target_qubits)}"]
         if self.controls:
             parts.append(f"ctrl={list(self.controls)}")
