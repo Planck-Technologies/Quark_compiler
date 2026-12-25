@@ -81,7 +81,7 @@ def test_toffoli_pair_t_count() -> None:
     circuit = Circuit(3, gates=[toffoli, toffoli])
     lowered = DecomposePass().optimize(circuit)
     assert sum(g.gate_type in {GateType.T, GateType.TDG} for g in lowered) == 14
-    result = optimize(lowered)
+    result = optimize(lowered, merge_rotations=True)
     assert are_equivalent(result, circuit)
     assert not any(g.gate_type in {GateType.T, GateType.TDG} for g in result)
 

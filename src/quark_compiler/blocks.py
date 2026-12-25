@@ -414,6 +414,18 @@ def _render(
     return gates
 
 
+def move_cliffords_last(run: Sequence[Gate], qubit: int) -> list[Gate]:
+    """Writes a run of gates on one qubit as rotations and then Clifford gates.
+
+    No search is involved. The Clifford part gets the shortest possible form.
+
+    Args:
+        run: Uncontrolled gates that all act on the qubit, in order.
+        qubit: The qubit.
+    """
+    return _render(_Program.from_gates(run, (qubit,)), (), (qubit,))
+
+
 class _Sweep:
     """One pass over a circuit from left to right.
 

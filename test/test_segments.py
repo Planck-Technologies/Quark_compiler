@@ -49,7 +49,7 @@ def test_workers_do_not_change_the_result() -> None:
 def test_pipeline_accepts_workers() -> None:
     """The option is available in the pipeline."""
     circuit = random_circuit(random.Random(4), num_gates=80)
-    assert are_equivalent(circuit, optimize(circuit, workers=2))
+    assert are_equivalent(circuit, optimize(circuit, block_size=3, workers=2))
 
 
 def test_merging_opaque_gates_counts_as_an_improvement() -> None:

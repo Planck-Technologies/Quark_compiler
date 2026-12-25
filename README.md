@@ -15,10 +15,11 @@ uv run quark-compiler circuit.qasm -o optimized.qasm
 | Option | Effect |
 |---|---|
 | `--decompose` | Lowers multi-qubit gates to CNOTs first, which often exposes more savings |
-| `--block-size 4` | Rewrites larger blocks: fewer two-qubit gates, but several times slower. The default is 3, and 1 turns this off |
+| `--merge-rotations` | Merges rotations across Clifford gates and qubits, which saves T gates. Off by default for now |
+| `--block-size 3` | Rewrites blocks of up to 3 qubits with fewer CNOTs. 4 saves more but is several times slower. The default, 1, turns this off for now |
 | `--clifford-t` | Writes rotations by multiples of π/4 as named Clifford+T gates |
 | `--precision 1e-3` | Replaces all rotations by Clifford+T gates, within this total error |
-| `--workers 4` | Uses several processes. This helps from about 10,000 gates |
+| `--workers 4` | Uses several processes for `--block-size`. This helps from about 10,000 gates |
 
 `--precision` needs an optional dependency: `uv sync --extra synthesis`, or
 `pip install 'quark-compiler[synthesis]'`.
@@ -47,9 +48,11 @@ the total number of gates can grow if that saves two-qubit gates.
 | Pass | What it does |
 |---|---|
 | `GateCancellationPass` | Looks back past commuting gates for one to cancel or merge with |
-| `RotationMergingPass` | Merges rotations that are equal once Clifford gates are undone, even on different qubits |
 | `HadamardConjugationPass` | Turns H X H into Z and similar |
-| `BlockResynthesisPass` | Rewrites blocks of 2 to 4 qubits with fewer CNOTs |
+| `SingleQubitRunPass` | Shortens runs of gates on one qubit to at most three rotations and a few Clifford gates |
+| `LinearSectionPass` | Rebuilds sections of CNOT and SWAP gates with fewer CNOTs |
+| `RotationMergingPass` | Only with `--merge-rotations`: merges rotations that are equal once Clifford gates are undone, even on different qubits |
+| `BlockResynthesisPass` | Only with `--block-size`: rewrites blocks of 2 to 4 qubits with fewer CNOTs |
 | `NamedGatePass` | Turns RZ(π/2) into S and similar |
 
 Three more passes are optional: `DecomposePass` lowers multi-qubit gates,
@@ -67,8 +70,8 @@ and `PassManager` chains them.
 |---|---|
 | `gate.py` | Gate types, and which gates commute and combine |
 | `circuit.py` | The circuit container, depth and dependency graph |
-| `optimizer.py`, `rotations.py`, `blocks.py` | Default passes |
-| `decompose.py`, `synthesis.py`, `segments.py` | Optional passes |
+| `optimizer.py`, `runs.py`, `linear.py` | Default passes |
+| `rotations.py`, `blocks.py`, `decompose.py`, `synthesis.py`, `segments.py` | Optional passes |
 | `pipeline.py` | The default pipeline |
 | `qasm.py`, `__main__.py` | OpenQASM and the command line |
 | `simulator.py` | Exact equivalence check for up to 10 qubits |
@@ -83,9 +86,9 @@ then check the commutation and merging rules against these matrices.
 - **Global phase is not preserved.** RZ(π) and Z count as equal. This cannot be
   measured, but matters if you later use a whole optimized circuit as a
   controlled block.
-- **SWAP and CZ can become CNOTs** if a rewritten block contains them. A SWAP
-  counts as three CNOTs, so the number of two-qubit gates can rise where your
-  hardware has a native SWAP. `--block-size 1` prevents this.
+- **SWAPs can become CNOTs** if they are next to CNOTs, and with `--block-size` so
+  can CZ gates. A SWAP counts as three CNOTs, so the number of two-qubit gates can
+  rise where your hardware has a native SWAP.
 - **`--precision` is an approximation.** The error is measured in operator norm and
   shared evenly between the rotations. The smallest value is 1e-9.
 - **Controlled Z, S and T are phases, not controlled RZ.** Controlled RX, RY and
@@ -104,10 +107,21 @@ A selection, after lowering to CNOTs:
 
 | Circuit | Two-qubit gates | T-like gates |
 |---|---|---|
-| Quantum Fourier transform, 8 qubits | 56 → 53 | 84 → 42 |
-| Chain of Toffolis, 6 qubits | 42 → 26 | 49 → 31 |
-| Adder, 8 bits | 129 → 81 | 112 → 64 |
-| Random Clifford+T, 20 qubits, 5,000 gates | 1967 → 1833 | 989 → 569 |
+| Quantum Fourier transform, 8 qubits | 56 → 56 (53) | 84 → 63 (42) |
+| Chain of Toffolis, 6 qubits | 42 → 42 (26) | 49 → 41 (31) |
+| Adder, 8 bits | 129 → 121 (81) | 112 → 96 (64) |
+| Random Clifford+T, 20 qubits, 5,000 gates | 1967 → 1889 (1834) | 989 → 577 (569) |
+| Random CNOTs, 10 qubits, 1,000 gates | 1000 → 37 (34) | 0 |
+
+The numbers in parentheses are with `--merge-rotations --block-size 3`.
+
+The script also accepts OpenQASM files and folders, such as the public
+[QASMBench](https://github.com/pnnl/QASMBench) collection. Every circuit gets a time
+limit, and small circuits are checked with the simulator:
+
+```console
+uv run python benchmarks/run.py QASMBench/small --time-limit 300
+```
 
 ## Development
 

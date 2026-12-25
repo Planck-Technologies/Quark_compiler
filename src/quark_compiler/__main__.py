@@ -46,10 +46,15 @@ def main(argv: list[str] | None = None) -> int:
         help="write rotations by multiples of pi/4 with named gates",
     )
     parser.add_argument(
+        "--merge-rotations",
+        action="store_true",
+        help="merge rotations across Clifford gates, which saves T gates",
+    )
+    parser.add_argument(
         "--block-size",
         type=int,
         choices=range(1, 5),
-        default=3,
+        default=1,
         help="largest block to rewrite with fewer two-qubit gates; 1 is off "
         "(default: %(default)s)",
     )
@@ -76,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
             circuit,
             decompose=args.decompose,
             clifford_t=args.clifford_t,
+            merge_rotations=args.merge_rotations,
             block_size=args.block_size,
             precision=args.precision,
             workers=args.workers,

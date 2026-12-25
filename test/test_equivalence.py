@@ -24,6 +24,11 @@ from quark_compiler.simulator import unitary_columns
 _Optimize = Callable[[Circuit], Circuit]
 
 
+def _optimize_fully(circuit: Circuit) -> Circuit:
+    """Runs the pipeline with the methods that are off by default."""
+    return optimize(circuit, merge_rotations=True, block_size=3)
+
+
 def _cnot(control: int, target: int) -> Gate:
     """Builds a CNOT."""
     return Gate(GateType.CNOT, (target,), (control,))
@@ -71,8 +76,9 @@ def test_removal_keeps_dependencies_on_every_wire() -> None:
         NamedGatePass().optimize,
         NamedGatePass(split=True).optimize,
         optimize,
+        _optimize_fully,
     ],
-    ids=["cancel", "rotations", "hadamard", "named", "split", "pipeline"],
+    ids=["cancel", "rotations", "hadamard", "named", "split", "pipeline", "all"],
 )
 def test_random_circuits_are_preserved(
     optimize_circuit: _Optimize, controlled: bool
@@ -97,8 +103,8 @@ def test_large_angles_keep_their_precision(magnitude: float) -> None:
             if gate_type is not GateType.T:
                 angle = magnitude * rng.uniform(-1, 1)
             circuit.add_gate(Gate(gate_type, (0,), controls, angle))
-        result = optimize(circuit)
-        assert are_equivalent(circuit, result, tolerance=1e-9), circuit
+        for result in (optimize(circuit), _optimize_fully(circuit)):
+            assert are_equivalent(circuit, result, tolerance=1e-9), circuit
 
 
 def test_one_cancellation_sweep_is_enough() -> None:

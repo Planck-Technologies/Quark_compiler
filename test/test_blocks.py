@@ -155,8 +155,8 @@ def test_pipeline_block_size(block_size: int) -> None:
     """Larger blocks find savings on a Toffoli chain, and 1 finds none."""
     toffolis = [Gate(GateType.CNOT, (q + 2,), (q, q + 1)) for q in (0, 1, 2, 1, 0)]
     lowered = DecomposePass().optimize(Circuit(5, gates=toffolis))
-    baseline = optimize(lowered, block_size=1)
-    result = optimize(lowered, block_size=block_size)
+    baseline = optimize(lowered, merge_rotations=True)
+    result = optimize(lowered, merge_rotations=True, block_size=block_size)
     assert are_equivalent(lowered, result)
     assert non_clifford_count(result) <= non_clifford_count(baseline)
     if block_size > 1:
@@ -167,7 +167,7 @@ def test_pipeline_quality_on_a_toffoli_chain() -> None:
     """Pins the results in the README, which no other test would notice."""
     down = [Gate(GateType.CNOT, (q + 2,), (q, q + 1)) for q in range(4)]
     chain = Circuit(6, gates=[*down, *reversed(down[:-1])])
-    result = optimize(chain, decompose=True)
+    result = optimize(chain, decompose=True, merge_rotations=True, block_size=3)
     assert are_equivalent(chain, result)
     assert _cnots(result) <= 26
     assert non_clifford_count(result) <= 31
@@ -207,7 +207,7 @@ def test_swap_counts_as_three_cnots() -> None:
     """The guarantee is about CNOTs, not about the number of two-qubit gates."""
     gates = [Gate(GateType.SWAP, (0, 1)), Gate(GateType.SWAP, (1, 2)), _cnot(0, 1)]
     circuit = Circuit(3, gates=gates)
-    result = optimize(circuit)
+    result = optimize(circuit, block_size=3)
     assert are_equivalent(circuit, result)
     assert _cnots(result) < _cnots(circuit) == 7
 
