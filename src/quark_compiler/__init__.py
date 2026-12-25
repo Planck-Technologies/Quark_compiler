@@ -1,5 +1,6 @@
 """A small optimizing compiler for quantum circuits."""
 
+from quark_compiler.blocks import BlockResynthesisPass
 from quark_compiler.circuit import Circuit
 from quark_compiler.decompose import DecomposePass
 from quark_compiler.gate import Gate, GateType
@@ -13,9 +14,12 @@ from quark_compiler.optimizer import (
 from quark_compiler.pipeline import optimize
 from quark_compiler.qasm import QasmError, from_qasm, to_qasm
 from quark_compiler.rotations import RotationMergingPass
+from quark_compiler.segments import SegmentedPass
 from quark_compiler.simulator import are_equivalent
+from quark_compiler.synthesis import RotationSynthesisPass
 
 __all__ = [
+    "BlockResynthesisPass",
     "Circuit",
     "DecomposePass",
     "Gate",
@@ -27,6 +31,8 @@ __all__ = [
     "PassManager",
     "QasmError",
     "RotationMergingPass",
+    "RotationSynthesisPass",
+    "SegmentedPass",
     "are_equivalent",
     "from_qasm",
     "optimize",

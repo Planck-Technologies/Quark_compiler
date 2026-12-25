@@ -50,6 +50,7 @@ def test_to_dag_topological_sort() -> None:
 
 
 def test_dag_edges_record_their_wires() -> None:
+    """An edge between two gates lists all qubits they share."""
     cnot, x = Gate(GateType.CNOT, (1,), (0,)), Gate(GateType.X, (1,))
     dag = Circuit(2, gates=[cnot, cnot, x]).to_dag()
     assert dag.edges[(0, cnot), (1, cnot)]["qubits"] == {0, 1}
@@ -57,6 +58,7 @@ def test_dag_edges_record_their_wires() -> None:
 
 
 def test_invalid_sizes() -> None:
+    """Sizes must be non-negative integers."""
     with pytest.raises(ValueError):
         Circuit(-1)
     with pytest.raises(ValueError):
@@ -70,6 +72,7 @@ def test_invalid_sizes() -> None:
 
 
 def test_container_behavior() -> None:
+    """Circuits support len, iteration, equality and repr."""
     h, x = Gate(GateType.H, (0,)), Gate(GateType.X, (0,))
     circuit = Circuit(1, gates=[h, x])
     assert len(circuit) == 2
@@ -86,6 +89,7 @@ def test_container_behavior() -> None:
 
 
 def test_depth() -> None:
+    """Barriers align qubits without adding a layer."""
     h0, h1 = Gate(GateType.H, (0,)), Gate(GateType.H, (1,))
     barrier = Gate(GateType.BARRIER, (0, 1))
     assert Circuit(0).depth() == 0
@@ -94,6 +98,7 @@ def test_depth() -> None:
 
 
 def test_inverse() -> None:
+    """The inverse reverses the order and inverts each gate."""
     gates = [Gate(GateType.H, (0,)), Gate(GateType.S, (0,))]
     assert Circuit(1, gates=gates).inverse().gates == (
         Gate(GateType.SDG, (0,)),
@@ -102,6 +107,7 @@ def test_inverse() -> None:
 
 
 def test_iteration_uses_a_snapshot() -> None:
+    """Adding gates while iterating does not loop forever."""
     circuit = Circuit(1, gates=[Gate(GateType.H, (0,))])
     for gate in circuit:
         circuit.add_gate(gate)

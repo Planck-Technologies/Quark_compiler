@@ -51,6 +51,7 @@ class _Node:
     __slots__ = ("gate", "previous", "following", "removed")
 
     def __init__(self, gate: Gate) -> None:
+        """Creates a node without neighbors."""
         self.gate = gate
         self.previous: dict[int, _Node] = {}
         self.following: dict[int, _Node] = {}
@@ -61,6 +62,7 @@ class _WireList:
     """A gate list with constant-time removal and per-wire navigation."""
 
     def __init__(self, gates: Iterable[Gate]) -> None:
+        """Links the gates on every wire."""
         self._nodes = [_Node(gate) for gate in gates]
         last: dict[int, _Node] = {}
         for node in self._nodes:
@@ -86,6 +88,7 @@ class _WireList:
         node.removed = True
 
     def __iter__(self) -> Iterator[_Node]:
+        """Iterates over the remaining nodes in order."""
         return (node for node in self._nodes if not node.removed)
 
     def gates(self) -> Iterator[Gate]:
@@ -99,6 +102,7 @@ class _Run:
     __slots__ = ("basis", "size")
 
     def __init__(self, basis: str | None) -> None:
+        """Starts an empty run."""
         self.basis = basis
         self.size = 0
 
@@ -195,6 +199,7 @@ class HadamardConjugationPass:
 
     @staticmethod
     def _is_hadamard(node: _Node) -> bool:
+        """Whether a node is an uncontrolled Hadamard."""
         return node.gate.gate_type is GateType.H and not node.gate.controls
 
     @staticmethod
@@ -221,6 +226,48 @@ class HadamardConjugationPass:
         return None
 
 
+# RZ by each multiple of pi/4, up to global phase.
+_Z_ROTATIONS: tuple[tuple[GateType, ...], ...] = (
+    (),
+    (GateType.T,),
+    (GateType.S,),
+    (GateType.S, GateType.T),
+    (GateType.Z,),
+    (GateType.SDG, GateType.TDG),
+    (GateType.SDG,),
+    (GateType.TDG,),
+)
+
+# Gates before and after a Z rotation that make it a rotation about another axis.
+BASIS_CHANGES: dict[str, tuple[tuple[GateType, ...], tuple[GateType, ...]]] = {
+    "X": ((GateType.H,), (GateType.H,)),
+    "Y": ((GateType.SDG, GateType.H), (GateType.H, GateType.S)),
+    "Z": ((), ()),
+}
+
+
+def exact_rotation(axis: str, angle: float) -> tuple[GateType, ...] | None:
+    """Writes a rotation by a multiple of pi/4 with named gates.
+
+    Args:
+        axis: "X", "Y" or "Z".
+        angle: The rotation angle.
+
+    Returns:
+        Clifford+T gates that are equal up to global phase, in order, or None if
+        the angle is not a multiple of pi/4.
+    """
+    steps = round(angle / (math.pi / 4))
+    if abs(angle - steps * math.pi / 4) >= ANGLE_TOLERANCE:
+        return None
+    if steps % 8 == 0:
+        return ()
+    if steps % 8 == 4:
+        return (GateType(axis),)
+    before, after = BASIS_CHANGES[axis]
+    return (*before, *_Z_ROTATIONS[steps % 8], *after)
+
+
 class NamedGatePass:
     """Replaces rotations by named gates where one exists, up to global phase.
 
@@ -228,41 +275,23 @@ class NamedGatePass:
     and RY(pi) become X and Y.
     """
 
-    _NAMED = {
-        ("Z", 1): (GateType.T,),
-        ("Z", 2): (GateType.S,),
-        ("Z", 4): (GateType.Z,),
-        ("Z", 6): (GateType.SDG,),
-        ("Z", 7): (GateType.TDG,),
-        ("X", 4): (GateType.X,),
-        ("Y", 4): (GateType.Y,),
-    }
-    _SPLIT = {
-        ("Z", 3): (GateType.S, GateType.T),
-        ("Z", 5): (GateType.SDG, GateType.TDG),
-    }
-
     def __init__(self, split: bool = False) -> None:
         """Initializes the pass.
 
         Args:
-            split: Also replace RZ(3*pi/4) and RZ(5*pi/4), which need two gates
-                each. This makes every RZ multiple of pi/4 a Clifford+T gate.
+            split: Also replace rotations that need several named gates. This
+                turns every rotation by a multiple of pi/4 into Clifford+T gates.
         """
-        self._table = self._NAMED | (self._SPLIT if split else {})
+        self._split = split
 
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
         gates: list[Gate] = []
         for gate in circuit:
-            if gate.angle is None or gate.rotation is None:
-                gates.append(gate)
-                continue
-            axis, angle = gate.rotation
-            steps = round(angle / (math.pi / 4))
-            exact = abs(angle - steps * math.pi / 4) < ANGLE_TOLERANCE
-            names = self._table.get((axis, steps % 8)) if exact else None
-            if names is None:
+            names = None
+            if gate.angle is not None and gate.rotation is not None:
+                names = exact_rotation(*gate.rotation)
+            if names is None or (len(names) != 1 and not self._split):
                 gates.append(gate)
             else:
                 gates.extend(Gate(name, gate.target_qubits) for name in names)

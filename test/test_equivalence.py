@@ -2,6 +2,7 @@
 
 import math
 import random
+from collections.abc import Callable
 
 import pytest
 from helpers import placements, random_circuit
@@ -20,12 +21,16 @@ from quark_compiler import (
 )
 from quark_compiler.simulator import unitary_columns
 
+_Optimize = Callable[[Circuit], Circuit]
+
 
 def _cnot(control: int, target: int) -> Gate:
+    """Builds a CNOT."""
     return Gate(GateType.CNOT, (target,), (control,))
 
 
-def _assert_preserved(circuit: Circuit, optimize_circuit) -> Circuit:
+def _assert_preserved(circuit: Circuit, optimize_circuit: _Optimize) -> Circuit:
+    """Checks that a pass keeps the circuit equivalent and its input unmodified."""
     before = circuit.gates
     result = optimize_circuit(circuit)
     assert circuit.gates == before, "the input was modified"
@@ -69,7 +74,10 @@ def test_removal_keeps_dependencies_on_every_wire() -> None:
     ],
     ids=["cancel", "rotations", "hadamard", "named", "split", "pipeline"],
 )
-def test_random_circuits_are_preserved(optimize_circuit, controlled) -> None:
+def test_random_circuits_are_preserved(
+    optimize_circuit: _Optimize, controlled: bool
+) -> None:
+    """Every pass keeps random circuits equivalent."""
     rng = random.Random(0)
     for _ in range(400):
         circuit = random_circuit(rng, controlled=controlled)
@@ -77,7 +85,8 @@ def test_random_circuits_are_preserved(optimize_circuit, controlled) -> None:
 
 
 @pytest.mark.parametrize("magnitude", [1e3, 1e8, 1e16, 1e300])
-def test_large_angles_keep_their_precision(magnitude) -> None:
+def test_large_angles_keep_their_precision(magnitude: float) -> None:
+    """Merging reduces huge angles exactly."""
     rng = random.Random(0)
     for _ in range(200):
         circuit = Circuit(2)
@@ -93,6 +102,7 @@ def test_large_angles_keep_their_precision(magnitude) -> None:
 
 
 def test_one_cancellation_sweep_is_enough() -> None:
+    """A second sweep finds nothing new."""
     rng = random.Random(1)
     cancel = GateCancellationPass().optimize
     for _ in range(2000):
@@ -133,6 +143,7 @@ def test_inverse_is_exact() -> None:
 
 
 def test_decomposition_is_equivalent() -> None:
+    """Lowered gates are equivalent and use only CNOTs as two-qubit gates."""
     supported = 0
     for gate in placements(3, max_controls=2):
         circuit = Circuit(3, gates=[gate])
@@ -151,5 +162,6 @@ def test_decomposition_is_equivalent() -> None:
 
 
 def test_doubly_controlled_z_is_decomposed() -> None:
+    """CCZ is lowered through a Toffoli."""
     ccz = Circuit(3, gates=[Gate(GateType.Z, (2,), (0, 1))])
     assert are_equivalent(ccz, DecomposePass().optimize(ccz))

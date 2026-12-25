@@ -96,6 +96,8 @@ class QasmError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class _Token:
+    """A piece of the source: its kind, text and line number."""
+
     kind: str
     text: str
     line: int
@@ -125,6 +127,7 @@ class _Definition:
 
 
 def _tokenize(source: str) -> list[_Token]:
+    """Splits the source into tokens, ending with an "end" token."""
     tokens, position, line = [], 0, 1
     while position < len(source):
         match = _TOKEN.match(source, position)
@@ -142,6 +145,7 @@ class _Expression:
     """Evaluates a parameter expression."""
 
     def __init__(self, tokens: list[_Token], variables: dict[str, float]) -> None:
+        """Prepares to evaluate tokens, given the values of the gate's parameters."""
         self._tokens = [*tokens, _Token("end", "end of expression", tokens[-1].line)]
         self._variables = variables
         self._index = 0
@@ -163,12 +167,15 @@ class _Expression:
 
     @staticmethod
     def _fail(token: _Token) -> NoReturn:
+        """Raises an error about an unexpected token."""
         raise QasmError(f"line {token.line}: unexpected {token.text!r} in expression")
 
     def _peek(self) -> _Token:
+        """The next token, without consuming it."""
         return self._tokens[self._index]
 
     def _accept(self, *symbols: str) -> str | None:
+        """Consumes the next token and returns it if it is one of the symbols."""
         token = self._peek()
         if token.kind == "symbol" and token.text in symbols:
             self._index += 1
@@ -176,6 +183,7 @@ class _Expression:
         return None
 
     def _sum(self) -> float:
+        """Parses terms joined by + and -."""
         value = self._product()
         while symbol := self._accept("+", "-"):
             right = self._product()
@@ -183,6 +191,7 @@ class _Expression:
         return value
 
     def _product(self) -> float:
+        """Parses factors joined by * and /."""
         value = self._unary()
         while symbol := self._accept("*", "/"):
             right = self._unary()
@@ -190,6 +199,7 @@ class _Expression:
         return value
 
     def _unary(self) -> float:
+        """Parses signs and powers. Powers bind tighter and group to the right."""
         if self._accept("-"):
             return -self._unary()
         if self._accept("+"):
@@ -200,12 +210,14 @@ class _Expression:
         return base
 
     def _parenthesized(self) -> float:
+        """Parses the rest of an expression after an opening parenthesis."""
         value = self._sum()
         if not self._accept(")"):
             self._fail(self._peek())
         return value
 
     def _atom(self) -> float:
+        """Parses a number, name, function call or parenthesized expression."""
         if self._accept("("):
             return self._parenthesized()
         token = self._peek()
@@ -271,6 +283,7 @@ class _Parser:
     """Builds a circuit from tokens."""
 
     def __init__(self, source: str) -> None:
+        """Prepares to parse a source file."""
         self._tokens = _tokenize(source)
         self._index = 0
         self._qregs: dict[str, range] = {}
@@ -297,35 +310,42 @@ class _Parser:
 
     @staticmethod
     def _fail(token: _Token, message: str) -> NoReturn:
+        """Raises an error at the line of a token."""
         raise QasmError(f"line {token.line}: {message}")
 
     def _peek(self) -> _Token:
+        """The next token, without consuming it."""
         return self._tokens[self._index]
 
     def _next(self) -> _Token:
+        """Consumes and returns the next token."""
         token = self._tokens[self._index]
         if token.kind != "end":
             self._index += 1
         return token
 
     def _accept(self, text: str) -> bool:
+        """Consumes the next token if it has the given text."""
         if self._peek().text == text:
             self._index += 1
             return True
         return False
 
     def _expect(self, text: str) -> None:
+        """Consumes the next token, which must have the given text."""
         token = self._next()
         if token.text != text:
             self._fail(token, f"expected {text!r}, got {token.text!r}")
 
     def _name(self) -> _Token:
+        """Consumes a name."""
         token = self._next()
         if token.kind != "name":
             self._fail(token, f"expected a name, got {token.text!r}")
         return token
 
     def _integer(self) -> int:
+        """Consumes a non-negative integer."""
         token = self._next()
         if token.kind != "number" or not token.text.isdigit():
             self._fail(token, f"expected an integer, got {token.text!r}")
@@ -334,6 +354,7 @@ class _Parser:
         return int(token.text)
 
     def _names(self) -> list[_Token]:
+        """Consumes a comma-separated list of names."""
         names = [self._name()]
         while self._accept(","):
             names.append(self._name())
@@ -342,6 +363,7 @@ class _Parser:
     # Statements
 
     def _statement(self) -> None:
+        """Parses one statement."""
         token = self._name()
         match token.text:
             case "include":
@@ -368,6 +390,7 @@ class _Parser:
                 self._application(token)
 
     def _register(self, registers: dict[str, range]) -> None:
+        """Parses a register declaration after its keyword."""
         name = self._name()
         if name.text in self._qregs or name.text in self._cregs:
             self._fail(name, f"register {name.text!r} is already defined")
@@ -395,6 +418,7 @@ class _Parser:
         return register[index : index + 1]
 
     def _arguments(self) -> list[range]:
+        """Parses comma-separated qubit arguments up to the semicolon."""
         arguments = [self._argument(self._qregs)]
         while self._accept(","):
             arguments.append(self._argument(self._qregs))
@@ -402,6 +426,7 @@ class _Parser:
         return arguments
 
     def _measure(self, token: _Token) -> None:
+        """Parses a measurement of a qubit or a whole register."""
         source = self._argument(self._qregs)
         self._expect("->")
         destination = self._argument(self._cregs)
@@ -412,6 +437,7 @@ class _Parser:
             self._gates.append(Gate(GateType.MEASURE, (qubit,), clbit=clbit))
 
     def _barrier(self, token: _Token) -> None:
+        """Parses a barrier."""
         qubits = tuple(q for argument in self._arguments() for q in argument)
         if len(set(qubits)) != len(qubits):
             self._fail(token, "repeated qubit")
@@ -419,6 +445,7 @@ class _Parser:
             self._gates.append(Gate(GateType.BARRIER, qubits))
 
     def _application(self, name: _Token) -> None:
+        """Parses a gate application, repeating it over registers."""
         parameters = [_Expression(p, {}).evaluate() for p in self._parameters()]
         arguments = self._arguments()
         sizes = {len(a) for a in arguments if len(a) != 1}
@@ -456,6 +483,7 @@ class _Parser:
     # Gate definitions
 
     def _definition(self) -> None:
+        """Parses a gate definition."""
         name = self._name()
         parameters: list[str] = []
         if self._accept("(") and not self._accept(")"):
@@ -531,6 +559,7 @@ class _Parser:
     def _apply_builtin(
         self, name: str, parameters: list[float], qubits: tuple[int, ...]
     ) -> None:
+        """Adds the gates for a built-in operation."""
         if name in _COMPOSITE:
             self._gates.extend(_composite(name, parameters, list(qubits)))
             return
@@ -560,6 +589,7 @@ def from_qasm(source: str) -> Circuit:
 
 
 def _export_gate(gate: Gate) -> str:
+    """Writes one gate as an OpenQASM statement."""
     qubits = ", ".join(f"q[{q}]" for q in (*gate.controls, *gate.target_qubits))
     if gate.gate_type is GateType.MEASURE:
         return f"measure {qubits} -> c[{gate.clbit}];"

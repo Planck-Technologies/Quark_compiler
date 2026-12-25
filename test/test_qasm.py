@@ -3,6 +3,10 @@
 import io
 import math
 import random
+import subprocess
+import sys
+from concurrent.futures import BrokenExecutor
+from pathlib import Path
 
 import pytest
 from helpers import random_circuit
@@ -23,10 +27,12 @@ HEADER = 'OPENQASM 2.0;\ninclude "qelib1.inc";\n'
 
 
 def _parse(body: str, qubits: int = 3) -> Circuit:
+    """Parses statements on registers q and c."""
     return from_qasm(f"{HEADER}qreg q[{qubits}];\ncreg c[{qubits}];\n{body}")
 
 
 def test_round_trip() -> None:
+    """Exported circuits parse back to equivalent ones."""
     rng = random.Random(0)
     exported = 0
     for _ in range(300):
@@ -42,6 +48,7 @@ def test_round_trip() -> None:
 
 
 def test_non_unitary_round_trip() -> None:
+    """Measurements, resets and barriers survive export."""
     gates = [
         Gate(GateType.H, (0,)),
         Gate(GateType.BARRIER, (0, 1)),
@@ -53,12 +60,14 @@ def test_non_unitary_round_trip() -> None:
 
 
 def test_registers_and_broadcasting() -> None:
+    """Registers are joined, and gates repeat over them."""
     circuit = from_qasm(
         HEADER + "qreg a[2]; qreg b[2]; creg c[2]; // comment\n"
         "h a; cx a, b; cx a[0], b; measure b -> c; barrier a, b[1];"
     )
 
     def cnot(control: int, target: int) -> Gate:
+        """Builds a CNOT."""
         return Gate(GateType.CNOT, (target,), (control,))
 
     assert circuit.num_qubits == 4
@@ -92,11 +101,13 @@ def test_registers_and_broadcasting() -> None:
     ],
 )
 def test_expressions(expression: str, value: float) -> None:
+    """Angles can be arithmetic expressions."""
     (gate,) = _parse(f"rx({expression}) q[0];")
     assert math.isclose(gate.angle, value)
 
 
 def test_gate_definitions() -> None:
+    """Custom gates are expanded with their parameters."""
     circuit = _parse(
         "gate inner(t) a { rz(t/2) a; }\n"
         "gate outer(t) a, b { inner(-t) b; barrier a, b; cx b, a; }\n"
@@ -111,13 +122,17 @@ def test_gate_definitions() -> None:
 
 
 def test_definition_uses_gates_known_at_that_point() -> None:
+    """Redefining a gate does not change earlier definitions."""
     circuit = _parse("gate g a { h a; } gate h a { x a; h a; } g q[0]; h q[0];")
     h, x = Gate(GateType.H, (0,)), Gate(GateType.X, (0,))
     assert circuit.gates == (h, x, h)
 
 
 def test_composite_gates() -> None:
+    """Gates without a direct equivalent match their definition."""
+
     def rotations(theta: float, phi: float, lam: float) -> Circuit:
+        """The Z-Y-Z rotations that define u3."""
         gates = [
             Gate(GateType.RZ, (0,), angle=lam),
             Gate(GateType.RY, (0,), angle=theta),
@@ -176,11 +191,12 @@ def test_composite_gates() -> None:
     ],
 )
 def test_errors(body: str, message: str) -> None:
+    """Invalid programs are rejected with a helpful message."""
     with pytest.raises(QasmError, match=message):
         _parse(body)
 
 
-def test_expansion_is_limited(monkeypatch) -> None:
+def test_expansion_is_limited(monkeypatch: pytest.MonkeyPatch) -> None:
     """A few lines can define a gate that expands to billions of operations."""
     monkeypatch.setattr(qasm, "_MAX_OPERATIONS", 1000)
     doubling = "gate g0 a { h a; }" + "".join(
@@ -210,17 +226,20 @@ def test_expansion_is_limited(monkeypatch) -> None:
     ],
 )
 def test_gate_names(call: str, expected: Gate) -> None:
+    """Every supported name maps to the right gate."""
     arguments = ", ".join(f"q[{q}]" for q in range(len(expected.all_qubits)))
     assert _parse(f"{call} {arguments};", 4).gates == (expected,)
 
 
 def test_u_aliases_and_empty_registers() -> None:
+    """u, U and u3 agree, and empty registers do nothing."""
     assert _parse("U(1,2,3) q[0];") == _parse("u(1,2,3) q[0];")
     assert _parse("u(1,2,3) q[0];") == _parse("u3(1,2,3) q[0];")
     assert _parse("u0(1) q[0]; qreg none[0]; h none; barrier none;").gates == ()
 
 
 def test_controlled_composites() -> None:
+    """Controlled gates match simpler equivalents."""
     controlled_x = _parse("cx q[0], q[1];", 2)
     assert are_equivalent(_parse("csx q[0], q[1]; csx q[0], q[1];", 2), controlled_x)
     assert are_equivalent(_parse("cu3(pi,0,pi) q[0], q[1];", 2), controlled_x)
@@ -229,6 +248,7 @@ def test_controlled_composites() -> None:
 
 
 def test_controlled_x_exports_like_cnot() -> None:
+    """X with controls and CNOT are the same gate."""
     for controls in range(1, 5):
         qubits = tuple(range(controls))
         x, cnot = (
@@ -239,11 +259,13 @@ def test_controlled_x_exports_like_cnot() -> None:
 
 
 def test_angles_survive_export_exactly() -> None:
+    """Export does not round."""
     circuit = Circuit(1, gates=[Gate(GateType.RZ, (0,), angle=1 / 3)])
     assert from_qasm(to_qasm(circuit)) == circuit
 
 
 def test_errors_name_the_line() -> None:
+    """Errors include the line number."""
     with pytest.raises(QasmError, match="line 6"):
         _parse("h q[0];\nbad q[0];")
     for version in ("3.0", "2.1"):
@@ -252,11 +274,17 @@ def test_errors_name_the_line() -> None:
 
 
 def test_export_rejects_gates_without_a_name() -> None:
+    """Gates that OpenQASM 2.0 lacks raise an error."""
     with pytest.raises(QasmError, match="decompose"):
         to_qasm(Circuit(4, gates=[Gate(GateType.H, (3,), (0, 1, 2))]))
 
 
-def test_command_line(tmp_path, capsys, monkeypatch) -> None:
+def test_command_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The command reads files and standard input and reports errors."""
     source = HEADER + "qreg q[2];\nh q[0];\nh q[0];\ncu1(pi) q[0], q[1];\n"
     path, output = tmp_path / "in.qasm", tmp_path / "out.qasm"
     path.write_text(source)
@@ -289,3 +317,61 @@ def test_command_line(tmp_path, capsys, monkeypatch) -> None:
     assert main([str(path)]) == 1
     assert main([str(tmp_path / "missing.qasm")]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_command_line_optimization_options(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Block size, precision and workers reach the pipeline."""
+    path = tmp_path / "in.qasm"
+    path.write_text(HEADER + "qreg q[3];\nswap q[0],q[1];\ncx q[0],q[1];\n")
+    assert main([str(path), "--block-size", "1"]) == 0
+    assert "swap" in capsys.readouterr().out
+    assert main([str(path), "--block-size", "2", "--workers", "2"]) == 0
+    result = capsys.readouterr().out
+    assert "swap" not in result
+    assert result.count("cx") == 2
+    assert main([str(path), "--precision", "2"]) == 1
+    assert "precision" in capsys.readouterr().err
+    assert main([str(path), "--workers", "0"]) == 1
+    assert "workers" in capsys.readouterr().err
+
+    pytest.importorskip("pygridsynth")
+    path.write_text(HEADER + "qreg q[1];\nrz(0.3) q[0];\n")
+    assert main([str(path), "--precision", "1e-2"]) == 0
+    result = capsys.readouterr().out
+    assert "rz" not in result
+    assert "t q[0]" in result
+
+
+def test_command_line_explains_failures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing dependency or a killed worker is one line, not a traceback."""
+    path = tmp_path / "in.qasm"
+    path.write_text(HEADER + "qreg q[1];\nrz(0.123) q[0];\n")
+    monkeypatch.setitem(sys.modules, "pygridsynth.gridsynth", None)
+    assert main([str(path), "--precision", "1e-2"]) == 1
+    assert "synthesis" in capsys.readouterr().err
+
+    def broken(*_: object, **__: object) -> Circuit:
+        """Fails like a pool whose worker was killed."""
+        raise BrokenExecutor("a worker died")
+
+    monkeypatch.setattr("quark_compiler.__main__.optimize", broken)
+    assert main([str(path)]) == 1
+    assert capsys.readouterr().err == "error: a worker died\n"
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
+def test_command_line_reports_a_full_disk(tmp_path: Path) -> None:
+    """Python would otherwise fail again at exit and change the exit code."""
+    path = tmp_path / "in.qasm"
+    path.write_text(HEADER + "qreg q[1];\nh q[0];\n")
+    command = [sys.executable, "-m", "quark_compiler", str(path)]
+    with open("/dev/full", "w") as full:
+        result = subprocess.run(command, stdout=full, stderr=subprocess.PIPE, text=True)
+    assert result.returncode == 1
+    assert result.stderr.startswith("error:") and result.stderr.count("\n") == 1

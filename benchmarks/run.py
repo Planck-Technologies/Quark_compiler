@@ -23,11 +23,13 @@ def gate(gate_type: GateType, *qubits: int, angle: float | None = None) -> Gate:
 
 
 def ghz(n: int) -> Circuit:
+    """A Hadamard and a chain of CNOTs."""
     cnots = [gate(GateType.CNOT, q, q + 1) for q in range(n - 1)]
     return Circuit(n, gates=[gate(GateType.H, 0), *cnots])
 
 
 def qft(n: int) -> Circuit:
+    """The quantum Fourier transform, without the final swaps."""
     circuit = Circuit(n)
     for i in reversed(range(n)):
         circuit.add_gate(gate(GateType.H, i))
@@ -38,11 +40,13 @@ def qft(n: int) -> Circuit:
 
 
 def qft_round_trip(n: int) -> Circuit:
+    """The Fourier transform followed by its inverse, which is the identity."""
     forward = qft(n)
     return forward.with_gates([*forward, *forward.inverse()])
 
 
 def toffoli_chain(n: int) -> Circuit:
+    """Toffolis on neighboring qubits, down the chain and back up."""
     down = [gate(GateType.CNOT, q, q + 1, q + 2) for q in range(n - 2)]
     return Circuit(n, gates=[*down, *reversed(down[:-1])])
 
@@ -64,6 +68,7 @@ def ripple_adder(bits: int) -> Circuit:
 
 
 def random_clifford_t(n: int, size: int, seed: int = 0) -> Circuit:
+    """Random H, S, T and CNOT gates."""
     rng = random.Random(seed)
     circuit = Circuit(n)
     for _ in range(size):
@@ -94,27 +99,38 @@ def statistics(circuit: Circuit) -> tuple[int, int, int, int]:
 
 
 def main() -> None:
+    """Optimizes every circuit and prints a table."""
     cases = {
         "ghz 8": ghz(8),
         "qft 8": qft(8),
         "qft 8 and inverse": qft_round_trip(8),
         "toffoli chain 6": toffoli_chain(6),
         "adder 3 bits": ripple_adder(3),
+        "adder 8 bits": ripple_adder(8),
         "random clifford+t 6q 300": random_clifford_t(6, 300),
         "random clifford+t 20q 5000": random_clifford_t(20, 5000),
         "shared control 4000": shared_control(4000),
     }
     print("Each cell is gates/multi-qubit/non-Clifford/depth, after decomposition.\n")
-    print(f"{'circuit':<28}{'before':>22}{'after':>22}{'seconds':>10}  check")
+    print(
+        f"{'circuit':<27}{'before':>21}{'after':>21}{'blocks of 4':>21}"
+        f"{'seconds':>16}  check"
+    )
     for name, circuit in cases.items():
         lowered = DecomposePass().optimize(circuit)
-        start = time.perf_counter()
-        result = optimize(lowered)
-        elapsed = time.perf_counter() - start
-        small = circuit.num_qubits <= 8
-        check = "-" if not small else str(are_equivalent(circuit, result))
-        before, after = ("/".join(map(str, statistics(c))) for c in (lowered, result))
-        print(f"{name:<28}{before:>22}{after:>22}{elapsed:>10.3f}  {check}")
+        columns = [statistics(lowered)]
+        seconds = []
+        check = "-"
+        for block_size in (3, 4):
+            start = time.perf_counter()
+            result = optimize(lowered, block_size=block_size)
+            seconds.append(time.perf_counter() - start)
+            columns.append(statistics(result))
+            if circuit.num_qubits <= 8 and check != "False":
+                check = str(are_equivalent(circuit, result))
+        cells = "".join(f"{'/'.join(map(str, column)):>21}" for column in columns)
+        times = "".join(f"{value:>8.2f}" for value in seconds)
+        print(f"{name:<27}{cells}{times}  {check}", flush=True)
 
 
 if __name__ == "__main__":

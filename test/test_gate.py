@@ -171,7 +171,8 @@ def test_gate_commutation_rules(
     assert gate_b.commutes_with(other=gate_a) == expected_commute
 
 
-def test_parametric_gate_validation():
+def test_parametric_gate_validation() -> None:
+    """Angles are required for rotations and rejected elsewhere."""
     with pytest.raises(ValueError, match="requires an angle"):
         Gate(GateType.RZ, target_qubits=(0,))
 
@@ -182,7 +183,8 @@ def test_parametric_gate_validation():
     assert gate.angle == math.pi
 
 
-def test_is_identity():
+def test_is_identity() -> None:
+    """Full turns are the identity, and fixed gates never are."""
     gate_not_id = Gate(GateType.RZ, target_qubits=(0,), angle=math.pi)
     assert not gate_not_id.is_identity
 
@@ -199,7 +201,8 @@ def test_is_identity():
     assert not gate_x.is_identity
 
 
-def test_inverse():
+def test_inverse() -> None:
+    """Inverses have the expected type and undo each other."""
     gate_x = Gate(GateType.X, target_qubits=(0,))
     inv_x = gate_x.inverse
     assert inv_x.gate_type == GateType.X
@@ -221,7 +224,8 @@ def test_inverse():
     assert math.isclose(inv_rz.angle, -math.pi / 3)
 
 
-def test_merge_with():
+def test_merge_with() -> None:
+    """Rotations about one axis add up or cancel."""
     gate_z = Gate(GateType.Z, target_qubits=(0,))
     gate_s = Gate(GateType.S, target_qubits=(0,))
 
@@ -242,7 +246,8 @@ def test_merge_with():
         gate_x.merge_with(gate_z)
 
 
-def test_commutation_rules_extended():
+def test_commutation_rules_extended() -> None:
+    """Gates commute with rotations about the same axis."""
     gate_x = Gate(GateType.X, target_qubits=(0,))
     gate_rx = Gate(GateType.RX, target_qubits=(0,), angle=math.pi / 2)
     assert gate_x.commutes_with(gate_rx)
@@ -297,19 +302,22 @@ def test_inverse_of_non_unitary_operations() -> None:
         ((GateType.BARRIER, (0,), (1,)), ValueError),
     ],
 )
-def test_invalid_arguments(arguments, error) -> None:
+def test_invalid_arguments(arguments: tuple, error: type[Exception]) -> None:
+    """Malformed gates are rejected."""
     with pytest.raises(error):
         Gate(*arguments)
 
 
 def test_every_gate_type_has_a_spec() -> None:
+    """The table covers the whole enum."""
     assert set(SPECS) == set(GateType)
 
 
 @pytest.mark.parametrize(
     "angle, expected", [(1e-3, False), (-1e-3, False), (1e-12, True), (-1e-12, True)]
 )
-def test_identity_tolerance(angle, expected) -> None:
+def test_identity_tolerance(angle: float, expected: bool) -> None:
+    """Only tiny angles count as no rotation."""
     assert Gate(GateType.RZ, (0,), angle=angle).is_identity is expected
 
 
@@ -322,6 +330,7 @@ def test_controlled_rotation_period() -> None:
 
 
 def test_equality_uses_angle_and_controls() -> None:
+    """Gates that differ in any field are different."""
     rz = Gate(GateType.RZ, (0,), angle=0.1)
     assert rz != Gate(GateType.RZ, (0,), angle=0.2)
     assert Gate(GateType.CNOT, (2,), (0,)) != Gate(GateType.CNOT, (2,), (1,))
@@ -330,6 +339,7 @@ def test_equality_uses_angle_and_controls() -> None:
 
 
 def test_merge_requires_same_controls() -> None:
+    """Controlled rotations only merge if their controls match."""
     gate = Gate(GateType.RX, (2,), (0,), angle=0.1)
     with pytest.raises(ValueError, match="same qubits"):
         gate.merge_with(Gate(GateType.RX, (2,), (1,), angle=0.1))
@@ -337,14 +347,20 @@ def test_merge_requires_same_controls() -> None:
 
 
 def test_merged_angle_stays_within_one_period() -> None:
+    """Merged angles do not grow without bound."""
     gate = Gate(GateType.RZ, (0,), angle=1.5 * math.pi)
     merged = gate.merge_with(gate)
     assert merged is not None and math.isclose(merged.angle, math.pi)
 
 
 def test_values_are_normalized() -> None:
-    class Index:  # Like a numpy integer.
+    """Fields are stored as built-in types."""
+
+    class Index:
+        """An integer-like object, such as a numpy integer."""
+
         def __index__(self) -> int:
+            """Returns the integer."""
             return 1
 
     measure = Gate(GateType.MEASURE, (Index(),), clbit=Index())
@@ -354,6 +370,7 @@ def test_values_are_normalized() -> None:
 
 
 def test_axis_errors_and_control_order() -> None:
+    """The order of controls does not matter, but their role does."""
     a = Gate(GateType.CNOT, (2,), (0, 1))
     assert a.merge_with(Gate(GateType.CNOT, (2,), (1, 0))) is None
     with pytest.raises(ValueError, match="same qubits"):

@@ -28,7 +28,8 @@ W = cmath.exp(0.25j * math.pi)
         (Gate(GateType.RZ, (0,), angle=math.pi / 2), [[W.conjugate(), 0], [0, W]]),
     ],
 )
-def test_single_qubit_matrices(gate, columns) -> None:
+def test_single_qubit_matrices(gate: Gate, columns: list[list[complex]]) -> None:
+    """Matrices match the textbook definitions, column by column."""
     for column, expected in zip(
         unitary_columns(Circuit(1, gates=[gate])), columns, strict=True
     ):
@@ -44,19 +45,22 @@ def test_single_qubit_matrices(gate, columns) -> None:
         (Gate(GateType.SWAP, (1, 2), (0,)), [0, 1, 2, 5, 4, 3, 6, 7]),
     ],
 )
-def test_permutations(gate, images) -> None:
+def test_permutations(gate: Gate, images: list[int]) -> None:
+    """Permutation gates send each basis state to the right one."""
     circuit = Circuit(int(math.log2(len(images))), gates=[gate])
     for column, image in zip(unitary_columns(circuit), images, strict=True):
         assert column.index(1) == image
 
 
 def test_controlled_phase() -> None:
+    """CU1 only changes the phase of |11>."""
     circuit = Circuit(2, gates=[Gate(GateType.CU1, (1,), (0,), angle=0.3)])
     diagonal = [column[i] for i, column in enumerate(unitary_columns(circuit))]
     assert diagonal == pytest.approx([1, 1, 1, cmath.exp(0.3j)])
 
 
 def test_equivalence_ignores_only_global_phase() -> None:
+    """A phase on part of the state is a difference."""
     z = Circuit(1, gates=[Gate(GateType.Z, (0,))])
     assert are_equivalent(z, Circuit(1, gates=[Gate(GateType.RZ, (0,), angle=math.pi)]))
     assert not are_equivalent(z, Circuit(1))
@@ -67,6 +71,7 @@ def test_equivalence_ignores_only_global_phase() -> None:
 
 
 def test_unsupported_circuits() -> None:
+    """Large circuits and measurements are rejected."""
     with pytest.raises(ValueError, match="qubits"):
         unitary_columns(Circuit(11))
     with pytest.raises(ValueError, match="MEASURE"):
@@ -74,6 +79,7 @@ def test_unsupported_circuits() -> None:
 
 
 def test_small_differences_and_barriers() -> None:
+    """Tiny angle differences count, and barriers do not."""
     a, b = (Circuit(1, gates=[Gate(GateType.RX, (0,), angle=t)]) for t in (1, 1.0001))
     assert not are_equivalent(a, b)
     barrier = Gate(GateType.BARRIER, (0,))

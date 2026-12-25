@@ -25,11 +25,19 @@ def placements(num_qubits: int, max_controls: int) -> list[Gate]:
     return gates
 
 
-def random_circuit(rng: random.Random, *, controlled: bool) -> Circuit:
+def non_clifford_count(circuit: Circuit) -> int:
+    """The number of uncontrolled rotations that are not multiples of pi/2."""
+    angles = [gate.rotation[1] for gate in circuit if gate.rotation is not None]
+    return sum(abs(math.remainder(angle, math.pi / 2)) > 1e-9 for angle in angles)
+
+
+def random_circuit(
+    rng: random.Random, *, controlled: bool = False, num_gates: int | None = None
+) -> Circuit:
     """A random circuit on two to four qubits that uses every gate type."""
     num_qubits = rng.choice([2, 3, 3, 4])
     circuit = Circuit(num_qubits)
-    for _ in range(rng.randint(2, 16)):
+    for _ in range(num_gates or rng.randint(2, 16)):
         # H, CNOT and T are repeated because they create the most interactions.
         gate_type = rng.choice(
             [*UNITARY_TYPES, GateType.H, GateType.H, GateType.CNOT, GateType.CNOT]
