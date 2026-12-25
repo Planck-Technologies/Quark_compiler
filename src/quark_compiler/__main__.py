@@ -13,7 +13,7 @@ from quark_compiler.qasm import from_qasm, to_qasm
 
 def _summary(circuit: Circuit) -> str:
     """One line with the size of a circuit."""
-    two_qubit = sum(len(g.all_qubits) > 1 and g.is_unitary for g in circuit)
+    two_qubit = sum(len(g.all_qubits) > 1 and g.operation.is_unitary for g in circuit)
     return (
         f"{len(circuit)} operations, {two_qubit} multi-qubit, depth {circuit.depth()}"
     )
@@ -46,10 +46,15 @@ def main(argv: list[str] | None = None) -> int:
         help="write rotations by multiples of pi/4 with named gates",
     )
     parser.add_argument(
+        "--merge-rotations",
+        action="store_true",
+        help="merge rotations across Clifford gates, which saves T gates",
+    )
+    parser.add_argument(
         "--block-size",
         type=int,
         choices=range(1, 5),
-        default=3,
+        default=1,
         help="largest block to rewrite with fewer two-qubit gates; 1 is off "
         "(default: %(default)s)",
     )
@@ -58,6 +63,11 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         metavar="ERROR",
         help="replace all rotations by Clifford+T gates within this total error",
+    )
+    parser.add_argument(
+        "--results-only",
+        action="store_true",
+        help="also remove gates that cannot change any measurement result",
     )
     parser.add_argument(
         "--workers",
@@ -76,8 +86,10 @@ def main(argv: list[str] | None = None) -> int:
             circuit,
             decompose=args.decompose,
             clifford_t=args.clifford_t,
+            merge_rotations=args.merge_rotations,
             block_size=args.block_size,
             precision=args.precision,
+            results_only=args.results_only,
             workers=args.workers,
         )
         text = to_qasm(result)

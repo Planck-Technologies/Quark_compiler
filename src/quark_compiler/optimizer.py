@@ -286,13 +286,15 @@ class NamedGatePass:
 
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
-        gates: list[Gate] = []
-        for gate in circuit:
-            names = None
-            if gate.angle is not None and gate.rotation is not None:
-                names = exact_rotation(*gate.rotation)
-            if names is None or (len(names) != 1 and not self._split):
-                gates.append(gate)
-            else:
-                gates.extend(Gate(name, gate.target_qubits) for name in names)
-        return circuit.with_gates(gates)
+        return circuit.with_gates(
+            new for gate in circuit for new in gate.rewrite(self._name)
+        )
+
+    def _name(self, gate: Gate) -> list[Gate]:
+        """Writes one gate with named gates, if that is possible and wanted."""
+        names = None
+        if gate.angle is not None and gate.rotation is not None:
+            names = exact_rotation(*gate.rotation)
+        if names is None or (len(names) != 1 and not self._split):
+            return [gate]
+        return [Gate(name, gate.target_qubits) for name in names]

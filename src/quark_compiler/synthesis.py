@@ -85,20 +85,21 @@ class RotationSynthesisPass:
             ImportError: If a rotation has to be approximated and the optional
                 pygridsynth package is not installed.
         """
-        inexact = sum(
-            gate.rotation is not None and exact_rotation(*gate.rotation) is None
-            for gate in circuit
-        )
+        rotations = [gate.operation.rotation for gate in circuit]
+        inexact = sum(r is not None and exact_rotation(*r) is None for r in rotations)
         error = self._precision / max(inexact, 1)
-        gates: list[Gate] = []
-        for gate in circuit:
+
+        def synthesize(gate: Gate) -> list[Gate]:
+            """Replaces one gate if it is a rotation."""
             if gate.angle is None or gate.rotation is None:
-                gates.append(gate)
-                continue
+                return [gate]
             axis, angle = gate.rotation
             names = exact_rotation(axis, angle)
             if names is None:
                 before, after = BASIS_CHANGES[axis]
                 names = (*before, *_approximate_rz(angle, error), *after)
-            gates.extend(Gate(name, gate.target_qubits) for name in names)
-        return circuit.with_gates(gates)
+            return [Gate(name, gate.target_qubits) for name in names]
+
+        return circuit.with_gates(
+            new for gate in circuit for new in gate.rewrite(synthesize)
+        )

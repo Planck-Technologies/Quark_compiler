@@ -62,7 +62,8 @@ def decompose_gate(gate: Gate) -> list[Gate]:
 
     Args:
         gate: The gate to rewrite. Uncontrolled single-qubit gates, CNOTs,
-            measurements, resets and barriers are returned unchanged.
+            measurements, resets and barriers are returned unchanged. The parts
+            of a conditional gate get its condition.
 
     Returns:
         Gates that are equivalent up to global phase, in order.
@@ -70,6 +71,8 @@ def decompose_gate(gate: Gate) -> list[Gate]:
     Raises:
         NotImplementedError: If the gate has too many controls.
     """
+    if gate.body is not None:
+        return gate.rewrite(decompose_gate)
     controls, targets = gate.controls, gate.target_qubits
     if gate.gate_type is GateType.SWAP:
         a, b = targets

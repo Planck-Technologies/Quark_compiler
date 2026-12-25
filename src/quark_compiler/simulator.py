@@ -1,4 +1,4 @@
-"""A small exact simulator for checking that circuits are equivalent."""
+"""A small exact simulator for checking that circuits do the same."""
 
 import cmath
 import math
@@ -82,6 +82,67 @@ def unitary_columns(circuit: Circuit) -> list[list[complex]]:
             apply_gate(state, gate)
         columns.append(state)
     return columns
+
+
+def outcome_probabilities(circuit: Circuit) -> dict[tuple[int, ...], float]:
+    """The probability of each result, for a circuit that starts with zeros.
+
+    The time grows exponentially with the number of qubits, and also with the number
+    of measurements and resets.
+
+    Args:
+        circuit: The circuit. It can measure, reset and use classical conditions.
+
+    Returns:
+        The final values of all classical bits, with bit 0 first, and their
+        probabilities. Impossible results are left out.
+
+    Raises:
+        ValueError: If the circuit is too large.
+    """
+    if circuit.num_qubits > _MAX_QUBITS:
+        raise ValueError(f"Only circuits up to {_MAX_QUBITS} qubits are supported")
+    start = [1 + 0j] + [0j] * (2**circuit.num_qubits - 1)
+    # Classical bits and a state whose squared length is the probability.
+    branches = [((0,) * circuit.num_clbits, start)]
+    for gate in circuit:
+        branches = [new for branch in branches for new in _run_gate(*branch, gate)]
+    result: dict[tuple[int, ...], float] = {}
+    for clbits, state in branches:
+        result[clbits] = result.get(clbits, 0.0) + _squared_length(state)
+    return result
+
+
+def _squared_length(state: list[complex]) -> float:
+    """The sum of the squared absolute values."""
+    return sum(abs(amplitude) ** 2 for amplitude in state)
+
+
+def _run_gate(
+    clbits: tuple[int, ...], state: list[complex], gate: Gate
+) -> list[tuple[tuple[int, ...], list[complex]]]:
+    """Applies any gate to one branch, which can split it into two."""
+    if gate.condition is not None:
+        bits = [clbits[i] for i in gate.condition.clbits]
+        if sum(bit << i for i, bit in enumerate(bits)) != gate.condition.value:
+            return [(clbits, state)]
+    gate = gate.operation
+    if gate.is_unitary or gate.gate_type is GateType.BARRIER:
+        apply_gate(state, gate)
+        return [(clbits, state)]
+    mask = 1 << gate.target_qubits[0]
+    branches = []
+    for outcome in (0, 1):
+        part = [a if bool(i & mask) == outcome else 0j for i, a in enumerate(state)]
+        if _squared_length(part) < 1e-20:
+            continue
+        bits = list(clbits)
+        if gate.clbit is not None:
+            bits[gate.clbit] = outcome
+        elif outcome:  # A reset turns 1 into 0.
+            part = [part[i ^ mask] for i in range(len(part))]
+        branches.append((tuple(bits), part))
+    return branches
 
 
 def are_equivalent(a: Circuit, b: Circuit, tolerance: float = 1e-7) -> bool:

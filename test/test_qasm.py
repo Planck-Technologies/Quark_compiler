@@ -167,7 +167,14 @@ def test_composite_gates() -> None:
         ("rz(1 q[0];", "unclosed"),
         ("h q[0]", "expected ';'"),
         ("h q[0]; $", "unexpected character"),
-        ("if (c==1) x q[0];", "not supported"),
+        ("if (c==1) barrier q;", "cannot be conditional"),
+        ("if (c==1) if (c==1) x q[0];", "cannot be conditional"),
+        ("if (q==1) x q[0];", "unknown classical register"),
+        ("if (c=1) x q[0];", "unexpected character"),
+        ("if (c==-1) x q[0];", "expected an integer"),
+        ("if (c==1) measure q -> c;", "its own measurements"),
+        ("creg e[0]; if (e==0) x q[0];", "conditions need"),
+        ("creg e[1001]; if (e==0) x q[0];", "conditions need"),
         ("opaque g a;", "not supported"),
         ("qreg q[1];", "already defined"),
         ("measure q -> c[0];", "same size"),
@@ -204,6 +211,10 @@ def test_expansion_is_limited(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     with pytest.raises(QasmError, match="operations"):
         _parse(doubling + "g39 q[0];")
+    for statement in ("reset q;", "barrier q;", "measure q -> c;"):
+        assert len(_parse(statement * 10)) > 0
+        with pytest.raises(QasmError, match="operations"):
+            _parse(statement * 400)
     nested = "gate g0 a { h a; }" + "".join(
         f"gate g{i} a {{ g{i - 1} a; }}" for i in range(1, 200)
     )
@@ -322,15 +333,20 @@ def test_command_line(
 def test_command_line_optimization_options(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Block size, precision and workers reach the pipeline."""
+    """All options reach the pipeline."""
     path = tmp_path / "in.qasm"
-    path.write_text(HEADER + "qreg q[3];\nswap q[0],q[1];\ncx q[0],q[1];\n")
-    assert main([str(path), "--block-size", "1"]) == 0
-    assert "swap" in capsys.readouterr().out
+    path.write_text(HEADER + "qreg q[2];\ncx q[0],q[1];\nh q[1];\ncx q[0],q[1];\n")
+    assert main([str(path)]) == 0
+    assert capsys.readouterr().out.count("cx") == 2
     assert main([str(path), "--block-size", "2", "--workers", "2"]) == 0
+    assert capsys.readouterr().out.count("cx") == 1
+    gates = "t q[1];\ncx q[0],q[1];\ncx q[1],q[0];\nt q[0];\n"
+    path.write_text(HEADER + "qreg q[2];\n" + gates)
+    assert main([str(path)]) == 0
+    assert capsys.readouterr().out.count("t q") == 2
+    assert main([str(path), "--merge-rotations"]) == 0
     result = capsys.readouterr().out
-    assert "swap" not in result
-    assert result.count("cx") == 2
+    assert "t q" not in result and "s q[0]" in result
     assert main([str(path), "--precision", "2"]) == 1
     assert "precision" in capsys.readouterr().err
     assert main([str(path), "--workers", "0"]) == 1
@@ -341,7 +357,7 @@ def test_command_line_optimization_options(
     assert main([str(path), "--precision", "1e-2"]) == 0
     result = capsys.readouterr().out
     assert "rz" not in result
-    assert "t q[0]" in result
+    assert "t q[0]" in result or "tdg q[0]" in result
 
 
 def test_command_line_explains_failures(
