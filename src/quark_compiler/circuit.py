@@ -76,6 +76,12 @@ class Circuit:
         """Returns a circuit of the same size with different gates."""
         return Circuit(self._num_qubits, self._num_clbits, gates)
 
+    def _with_valid_gates(self, gates: list[Gate]) -> "Circuit":
+        """Like `with_gates`, for a new list of gates that are known to fit."""
+        circuit = Circuit(self._num_qubits, self._num_clbits)
+        circuit._gates = gates
+        return circuit
+
     def inverse(self) -> "Circuit":
         """Returns the circuit that undoes this one.
 

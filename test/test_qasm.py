@@ -391,3 +391,38 @@ def test_command_line_reports_a_full_disk(tmp_path: Path) -> None:
         result = subprocess.run(command, stdout=full, stderr=subprocess.PIPE, text=True)
     assert result.returncode == 1
     assert result.stderr.startswith("error:") and result.stderr.count("\n") == 1
+
+
+def test_repeated_statement_uses_new_definition() -> None:
+    """A statement can mean something else after a gate definition."""
+    source = "OPENQASM 2.0; qreg q[1]; h q[0]; h q[0]; gate h a { x a; } h q[0];"
+    types = [gate.gate_type for gate in from_qasm(source)]
+    assert types == [GateType.H, GateType.H, GateType.X]
+
+
+def test_semicolons_and_braces_in_comments() -> None:
+    """Comments cannot end statements or definitions."""
+    source = """OPENQASM 2.0; // a; "b {
+    include "qelib1.inc"; qreg q[1]; // }
+    gate g a { x a; // h a; }
+    z a; } g q[0]; g q[0]; // g q[0];"""
+    types = [gate.gate_type for gate in from_qasm(source)]
+    assert types == [GateType.X, GateType.Z] * 2
+
+
+def test_error_after_repeated_statements_has_right_line() -> None:
+    """Statements that are only parsed once still count as lines."""
+    source = "OPENQASM 2.0;\nqreg q[1];\n" + "x q[0];\n" * 5 + "x q[1];\n"
+    with pytest.raises(QasmError, match="line 8: index 1 is out of range"):
+        from_qasm(source)
+
+
+def test_repeated_statements_count_as_operations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The limit also applies to statements that are only parsed once."""
+    monkeypatch.setattr("quark_compiler.qasm._MAX_OPERATIONS", 5)
+    source = "qreg q[1];" + "x q[0];" * 5
+    assert len(from_qasm(source)) == 5
+    with pytest.raises(QasmError, match="more than 5 operations"):
+        from_qasm(source + "x q[0];")

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import NoReturn
 
 from quark_compiler.circuit import Circuit
-from quark_compiler.gate import SPECS, Condition, Gate, GateType
+from quark_compiler.gate import SPECS, Condition, Gate, GateType, shared_gate
 
 # Limits that keep a small malicious file from exhausting time or memory.
 _MAX_EXPANSION_DEPTH = 100
@@ -37,6 +37,9 @@ _FUNCTIONS: dict[str, Callable[[float], float]] = {
     "ln": math.log,
     "sqrt": math.sqrt,
 }
+
+# Strings are matched so that comments are only found outside of them.
+_COMMENT = re.compile(r'"[^"\n]*"|//[^\n]*')
 
 # QASM name -> (gate type, number of controls), for gates that map to one Gate.
 _DIRECT: dict[str, tuple[GateType, int]] = {
@@ -76,6 +79,9 @@ _ALIASES = {"CX": "cx", "p": "rz", "u1": "rz", "cp": "cu1"}
 
 # Statements that `if` cannot be applied to.
 _NOT_CONDITIONAL = {"if", "include", "qreg", "creg", "gate", "opaque", "barrier"}
+
+# Statements that can change the meaning of later ones.
+_DECLARATIONS = {"include", "qreg", "creg", "gate"}
 
 # Gates that need several operations: name -> (parameters, qubits).
 _COMPOSITE = {
@@ -298,17 +304,76 @@ class _Parser:
 
     def parse(self) -> Circuit:
         """Parses the whole program."""
+        self._header()
+        while self._peek().kind != "end":
+            self._statement()
+        return self._circuit()
+
+    @classmethod
+    def parse_repetitive(cls, source: str) -> Circuit:
+        """Parses a program, but every different statement only once.
+
+        This is much faster for large programs. It accepts the same programs as
+        `parse`, but its errors have wrong line numbers.
+        """
+        if "//" in source:
+            source = _COMMENT.sub(
+                lambda match: "" if match[0].startswith("/") else match[0], source
+            )
+        parser = cls("")
+        # The gates and the number of operations of statements that were parsed since
+        # the last declaration. Their meaning cannot change until the next one.
+        known: dict[str, tuple[list[Gate], int]] = {}
+        *pieces, rest = source.split(";")
+        started = False  # Whether the header was parsed.
+        definition: list[str] = []  # The pieces of an incomplete gate definition.
+        depth = 0  # The number of braces that are open in it.
+        for piece in pieces:
+            statement = known.get(piece) if not definition else None
+            if statement is not None:
+                parser._gates += statement[0]
+                parser._count_operations(parser._peek(), statement[1])
+                continue
+            depth += piece.count("{") - piece.count("}")
+            definition.append(piece)
+            if depth > 0:
+                continue
+            text = ";".join(definition) + ";"
+            definition, depth = [], 0
+            parser._tokens, parser._index = _tokenize(text), 0
+            if not started:
+                parser._header()
+                started = True
+            start, operations = len(parser._gates), parser._operations
+            declares = "{" in text or parser._peek().text in _DECLARATIONS
+            while parser._peek().kind != "end":
+                parser._statement()
+            if declares:
+                known.clear()
+            else:
+                known[piece] = parser._gates[start:], parser._operations - operations
+        parser._tokens, parser._index = _tokenize(";".join([*definition, rest])), 0
+        if not started:
+            parser._header()
+        while parser._peek().kind != "end":
+            parser._statement()
+        return parser._circuit()
+
+    def _header(self) -> None:
+        """Parses the optional version."""
         if self._peek().text == "OPENQASM":
             self._next()
             version = self._next()
             if version.text not in {"2", "2.0"}:
                 self._fail(version, f"unsupported OpenQASM version {version.text}")
             self._expect(";")
-        while self._peek().kind != "end":
-            self._statement()
+
+    def _circuit(self) -> Circuit:
+        """The circuit of all statements so far."""
         num_qubits = sum(len(r) for r in self._qregs.values())
         num_clbits = sum(len(r) for r in self._cregs.values())
-        return Circuit(num_qubits, num_clbits, self._gates)
+        # The indices were checked against the registers.
+        return Circuit(num_qubits, num_clbits)._with_valid_gates(self._gates)
 
     # Token helpers
 
@@ -617,7 +682,7 @@ class _Parser:
         gate_type, controls = _DIRECT[name]
         angle = parameters[0] if parameters else None
         self._gates.append(
-            Gate(gate_type, qubits[controls:], qubits[:controls], angle=angle)
+            shared_gate(gate_type, qubits[controls:], qubits[:controls], angle)
         )
 
 
@@ -636,7 +701,11 @@ def from_qasm(source: str) -> Circuit:
     Raises:
         QasmError: If the program is invalid or uses an unsupported feature.
     """
-    return _Parser(source).parse()
+    try:
+        return _Parser.parse_repetitive(source)
+    except QasmError:
+        # This raises the error again, with the right line number.
+        return _Parser(source).parse()
 
 
 class _ClassicalNames:

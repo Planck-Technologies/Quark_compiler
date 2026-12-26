@@ -12,7 +12,7 @@ one. If both have the same phase error, the errors cancel.
 import secrets
 
 from quark_compiler.circuit import Circuit
-from quark_compiler.gate import Gate, GateType
+from quark_compiler.gate import Gate, GateType, shared_gate
 
 _FLIPS = {GateType.X, GateType.CNOT}
 
@@ -34,7 +34,9 @@ def _toffoli_up_to_phase(a: int, b: int, target: int) -> list[Gate]:
         (GateType.TDG, ()),
         (GateType.H, ()),
     )
-    return [Gate(gate_type, (target,), controls) for gate_type, controls in steps]
+    return [
+        shared_gate(gate_type, (target,), controls) for gate_type, controls in steps
+    ]
 
 
 class _Values:
@@ -71,11 +73,11 @@ class _Values:
         if not gate.is_unitary:
             # This includes barriers, which gates must not be paired across.
             changed = gate.all_qubits
-        elif all(gate.basis(qubit) == "Z" for qubit in gate.all_qubits):
-            return
         elif gate.gate_type in _FLIPS:
             labels[gate.target_qubits[0]] ^= self._product(self.of(*gate.controls))
             return
+        elif gate.spec.axis == "Z":
+            return  # The gate is diagonal.
         elif gate.gate_type is GateType.SWAP and not gate.controls:
             a, b = gate.target_qubits
             labels[a], labels[b] = labels[b], labels[a]
@@ -108,6 +110,8 @@ class ToffoliPairPass:
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
         paired = self._find_pairs(circuit)
+        if not paired:
+            return circuit._with_valid_gates(list(circuit))
         gates: list[Gate] = []
         for position, gate in enumerate(circuit):
             if position in paired:
@@ -115,7 +119,7 @@ class ToffoliPairPass:
                 gates.extend(_toffoli_up_to_phase(a, b, gate.target_qubits[0]))
             else:
                 gates.append(gate)
-        return circuit.with_gates(gates)
+        return circuit._with_valid_gates(gates)
 
     @staticmethod
     def _find_pairs(circuit: Circuit) -> set[int]:

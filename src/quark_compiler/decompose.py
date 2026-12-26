@@ -3,17 +3,17 @@
 import math
 
 from quark_compiler.circuit import Circuit
-from quark_compiler.gate import Gate, GateType
+from quark_compiler.gate import Gate, GateType, shared_gate
 
 
 def _one(gate_type: GateType, qubit: int, angle: float | None = None) -> Gate:
     """Builds an uncontrolled single-qubit gate."""
-    return Gate(gate_type, (qubit,), angle=angle)
+    return shared_gate(gate_type, (qubit,), angle=angle)
 
 
 def _cnot(control: int, target: int) -> Gate:
     """Builds a CNOT."""
-    return Gate(GateType.CNOT, (target,), (control,))
+    return shared_gate(GateType.CNOT, (target,), (control,))
 
 
 def _controlled_phase(control: int, target: int, angle: float) -> list[Gate]:
@@ -126,4 +126,13 @@ class DecomposePass:
 
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
-        return circuit.with_gates(g for gate in circuit for g in decompose_gate(gate))
+        # Gate objects are often shared, so each one is only decomposed once. The
+        # circuit keeps them alive, so their ids stay unique.
+        lowered: dict[int, list[Gate]] = {}
+        gates: list[Gate] = []
+        for gate in circuit:
+            new = lowered.get(id(gate))
+            if new is None:
+                new = lowered[id(gate)] = decompose_gate(gate)
+            gates += new
+        return circuit._with_valid_gates(gates)
