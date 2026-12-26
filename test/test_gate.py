@@ -1,10 +1,11 @@
 """Unit tests for the Gate class."""
 
 import math
+import pickle
 
 import pytest
 
-from quark_compiler.gate import SPECS, Gate, GateType
+from quark_compiler.gate import SPECS, Gate, GateType, shared_gate
 
 
 def test_valid_gate_creation() -> None:
@@ -387,3 +388,26 @@ def test_large_angles_are_reduced_exactly(angle: float) -> None:
     assert abs(reduced) <= 2 * math.pi
     assert math.isclose(math.cos(reduced / 2), math.cos(angle / 2), abs_tol=1e-12)
     assert math.isclose(math.sin(reduced / 2), math.sin(angle / 2), abs_tol=1e-12)
+
+
+def test_shared_gate_keeps_sign_of_zero() -> None:
+    """Equal angles with different signs are not mixed up."""
+    for angle in (0.0, -0.0, 0.0):
+        gate = shared_gate(GateType.RZ, (0,), (), angle)
+        assert math.copysign(1, gate.angle) == math.copysign(1, angle)
+
+
+def test_shared_gate_validates() -> None:
+    """Sharing does not skip the checks."""
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Overlapping"):
+            shared_gate(GateType.CNOT, (0,), (0,))
+
+
+def test_facts_do_not_change_gate() -> None:
+    """Computed facts are invisible and survive pickling."""
+    gate, fresh = (Gate(GateType.CNOT, (0,), (1,)) for _ in range(2))
+    assert gate.facts.site == gate.site
+    assert gate.facts is gate.facts
+    assert gate == fresh and hash(gate) == hash(fresh) and repr(gate) == repr(fresh)
+    assert pickle.loads(pickle.dumps(gate)) == fresh

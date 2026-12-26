@@ -5,11 +5,11 @@ Gates that a pass does not touch keep their relative order.
 """
 
 import math
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Sequence
 from typing import Protocol
 
 from quark_compiler.circuit import Circuit
-from quark_compiler.gate import ANGLE_TOLERANCE, Gate, GateType
+from quark_compiler.gate import ANGLE_TOLERANCE, Gate, GateType, shared_gate
 
 
 class Pass(Protocol):
@@ -36,75 +36,21 @@ class PassManager:
 
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the passes to a circuit."""
+        # A pass depends on nothing but its input. So once every pass in a row has
+        # returned its input, another round would not change anything either.
+        unchanged = 0
         while True:
             result = circuit
             for optimization_pass in self._passes:
-                result = optimization_pass.optimize(result)
+                before = result
+                result = optimization_pass.optimize(before)
+                if self._repeat:
+                    unchanged = unchanged + 1 if result == before else 0
+                    if unchanged == len(self._passes):
+                        return result
             if not self._repeat or result == circuit:
                 return result
             circuit = result
-
-
-class _Node:
-    """A gate linked to its neighbors on each of its qubit wires."""
-
-    __slots__ = ("gate", "previous", "following", "removed")
-
-    def __init__(self, gate: Gate) -> None:
-        """Creates a node without neighbors."""
-        self.gate = gate
-        self.previous: dict[int, _Node] = {}
-        self.following: dict[int, _Node] = {}
-        self.removed = False
-
-
-class _WireList:
-    """A gate list with constant-time removal and per-wire navigation."""
-
-    def __init__(self, gates: Iterable[Gate]) -> None:
-        """Links the gates on every wire."""
-        self._nodes = [_Node(gate) for gate in gates]
-        last: dict[int, _Node] = {}
-        for node in self._nodes:
-            for qubit in node.gate.all_qubits:
-                previous = last.get(qubit)
-                if previous is not None:
-                    node.previous[qubit] = previous
-                    previous.following[qubit] = node
-                last[qubit] = node
-
-    def remove(self, node: _Node) -> None:
-        """Removes a gate, joining its neighbors on every wire."""
-        for qubit in node.gate.all_qubits:
-            previous = node.previous.pop(qubit, None)
-            following = node.following.pop(qubit, None)
-            if previous is not None:
-                del previous.following[qubit]
-            if following is not None:
-                del following.previous[qubit]
-            if previous is not None and following is not None:
-                previous.following[qubit] = following
-                following.previous[qubit] = previous
-        node.removed = True
-
-    def __iter__(self) -> Iterator[_Node]:
-        """Iterates over the remaining nodes in order."""
-        return (node for node in self._nodes if not node.removed)
-
-    def gates(self) -> Iterator[Gate]:
-        """The remaining gates in order."""
-        return (node.gate for node in self)
-
-
-class _Run:
-    """Consecutive gates on one wire that are diagonal in the same basis."""
-
-    __slots__ = ("basis", "size")
-
-    def __init__(self, basis: str | None) -> None:
-        """Starts an empty run."""
-        self.basis = basis
-        self.size = 0
 
 
 class GateCancellationPass:
@@ -125,49 +71,75 @@ class GateCancellationPass:
         Returns:
             A new, equivalent circuit.
         """
+        # This is the innermost loop for large circuits, so everything is stored in
+        # lists of numbers instead of small objects.
         gates: list[Gate | None] = []
-        # The runs on each wire, and for each gate the runs it belongs to.
-        wires: dict[int, list[_Run]] = {}
-        membership: list[dict[int, _Run]] = []
-        # Remaining gates by site, latest last. Only the latest can be reached.
+        # The basis and the number of gates of every run.
+        run_basis: list[str | None] = []
+        run_size: list[int] = []
+        # The runs on each wire, latest last.
+        wires: list[list[int]] = [[] for _ in range(circuit.num_qubits)]
+        # The runs that each gate belongs to, in the order of its qubits. They start
+        # at the given index of the shared list.
+        members: list[int] = []
+        first_member: list[int] = []
+        # Remaining gates by site, latest last. Only the latest can be reached. The
+        # second dictionary finds the same lists by the id of a gate, which is faster.
+        # The circuit keeps its gates alive, so their ids stay unique.
         by_site: dict[tuple, list[int]] = {}
+        by_gate: dict[int, list[int]] = {}
 
         for gate in circuit:
-            if gate.is_identity:
+            is_identity, site, qubits, bases, _, _ = gate._facts or gate.facts
+            if is_identity:
                 continue
-            site = gate.site
-            candidates = by_site.setdefault(site, []) if site is not None else []
+            candidates = by_gate.get(id(gate))
+            if candidates is None and site is not None:
+                candidates = by_gate[id(gate)] = by_site.setdefault(site, [])
             if candidates:
                 partner = candidates[-1]
-                runs = membership[partner]
-                if all(wires[qubit][-1] is run for qubit, run in runs.items()):
-                    combined = gate.combine(gates[partner] or gate)
+                other = gates[partner] or gate
+                where = other.facts.qubits
+                start = first_member[partner]
+                for i, qubit in enumerate(where, start):
+                    if wires[qubit][-1] != members[i]:
+                        break
+                else:
+                    combined = gate.combine(other)
                     gates[partner] = None
                     candidates.pop()
                     if not combined:
-                        for qubit, run in runs.items():
-                            run.size -= 1
-                            if run.size == 0:  # Reopens the run before it.
+                        for i, qubit in enumerate(where, start):
+                            run = members[i]
+                            run_size[run] -= 1
+                            if run_size[run] == 0:  # Reopens the run before it.
                                 wires[qubit].pop()
                         continue
-                    # The merged gate replaces its partner in the same runs.
+                    # The merged gate replaces its partner in the same runs, which
+                    # are the latest ones on its wires.
+                    merged = combined[0]
                     candidates.append(len(gates))
-                    gates.append(combined[0])
-                    membership.append(runs)
+                    gates.append(merged)
+                    first_member.append(len(members))
+                    members += [wires[qubit][-1] for qubit in merged.facts.qubits]
                     continue
 
-            runs = {}
-            for qubit in gate.all_qubits:
-                stack = wires.setdefault(qubit, [])
-                basis = gate.basis(qubit)
-                if not stack or basis is None or stack[-1].basis != basis:
-                    stack.append(_Run(basis))
-                stack[-1].size += 1
-                runs[qubit] = stack[-1]
-            candidates.append(len(gates))
+            if candidates is not None:
+                candidates.append(len(gates))
             gates.append(gate)
-            membership.append(runs)
-        return circuit.with_gates(gate for gate in gates if gate is not None)
+            first_member.append(len(members))
+            for qubit, basis in zip(qubits, bases, strict=True):
+                stack = wires[qubit]
+                if stack and basis is not None and run_basis[stack[-1]] == basis:
+                    run = stack[-1]
+                    run_size[run] += 1
+                else:
+                    run = len(run_size)
+                    run_basis.append(basis)
+                    run_size.append(1)
+                    stack.append(run)
+                members.append(run)
+        return circuit._with_valid_gates([gate for gate in gates if gate is not None])
 
 
 class HadamardConjugationPass:
@@ -180,47 +152,69 @@ class HadamardConjugationPass:
 
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
-        wires = _WireList(circuit)
-        for node in wires:
-            replacement = self._conjugate(node.gate)
-            if replacement is None:
+        gates: list[Gate | None] = list(circuit)
+        # The position of the latest gate on every wire, and if it is a Hadamard.
+        last = [-1] * circuit.num_qubits
+        after_hadamard = [False] * circuit.num_qubits
+        # Gates with Hadamards before them on all wires: the positions of these, and
+        # of the Hadamards that directly follow the gate.
+        candidates: dict[int, tuple[list[int], list[int]]] = {}
+        for position, gate in enumerate(circuit):
+            qubits = (gate._facts or gate.facts).qubits
+            if gate.gate_type is GateType.H and not gate.controls:
+                (qubit,) = qubits
+                if last[qubit] in candidates:
+                    candidates[last[qubit]][1].append(position)
+                last[qubit] = position
+                after_hadamard[qubit] = True
                 continue
-            around = [
-                neighbors.get(qubit)
-                for qubit in node.gate.all_qubits
-                for neighbors in (node.previous, node.following)
-            ]
-            hadamards = [n for n in around if n is not None and self._is_hadamard(n)]
-            if len(hadamards) == len(around):
-                for hadamard in hadamards:
-                    wires.remove(hadamard)
-                node.gate = replacement
-        return circuit.with_gates(wires.gates())
+            surrounded = True
+            for qubit in qubits:
+                if not after_hadamard[qubit]:
+                    surrounded = False
+                    break
+            if surrounded:
+                candidates[position] = [last[qubit] for qubit in qubits], []
+            for qubit in qubits:
+                last[qubit] = position
+                after_hadamard[qubit] = False
 
-    @staticmethod
-    def _is_hadamard(node: _Node) -> bool:
-        """Whether a node is an uncontrolled Hadamard."""
-        return node.gate.gate_type is GateType.H and not node.gate.controls
+        for position, (before, after) in candidates.items():
+            gate = gates[position]
+            # An earlier gate may have used up a Hadamard before this one, but never
+            # one after it.
+            if (
+                gate is None
+                or len(after) != len(before)
+                or any(gates[hadamard] is None for hadamard in before)
+            ):
+                continue
+            replacement = self._conjugate(gate)
+            if replacement is not None:
+                gates[position] = replacement
+                for hadamard in (*before, *after):
+                    gates[hadamard] = None
+        return circuit._with_valid_gates([gate for gate in gates if gate is not None])
 
     @staticmethod
     def _conjugate(gate: Gate) -> Gate | None:
         """The gate between Hadamards on all of its qubits, if it is supported."""
         targets, controls = gate.target_qubits, gate.controls
         if gate.gate_type is GateType.CNOT and len(controls) == 1:
-            return Gate(GateType.CNOT, controls, targets)
+            return shared_gate(GateType.CNOT, controls, targets)
         if controls:
             return None
         match gate.gate_type:
             case GateType.X:
-                return Gate(GateType.Z, targets)
+                return shared_gate(GateType.Z, targets)
             case GateType.Z:
-                return Gate(GateType.X, targets)
+                return shared_gate(GateType.X, targets)
             case GateType.Y:
                 return gate
             case GateType.RX:
-                return Gate(GateType.RZ, targets, angle=gate.angle)
+                return shared_gate(GateType.RZ, targets, angle=gate.angle)
             case GateType.RZ:
-                return Gate(GateType.RX, targets, angle=gate.angle)
+                return shared_gate(GateType.RX, targets, angle=gate.angle)
             case GateType.RY:
                 return gate.inverse
         return None
@@ -286,9 +280,16 @@ class NamedGatePass:
 
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
-        return circuit.with_gates(
-            new for gate in circuit for new in gate.rewrite(self._name)
-        )
+        # Gate objects are often shared, so each one is only looked at once. The
+        # circuit keeps them alive, so their ids stay unique.
+        named: dict[int, list[Gate]] = {}
+        gates: list[Gate] = []
+        for gate in circuit:
+            new = named.get(id(gate))
+            if new is None:
+                new = named[id(gate)] = gate.rewrite(self._name)
+            gates += new
+        return circuit._with_valid_gates(gates)
 
     def _name(self, gate: Gate) -> list[Gate]:
         """Writes one gate with named gates, if that is possible and wanted."""
@@ -297,4 +298,4 @@ class NamedGatePass:
             names = exact_rotation(*gate.rotation)
         if names is None or (len(names) != 1 and not self._split):
             return [gate]
-        return [Gate(name, gate.target_qubits) for name in names]
+        return [shared_gate(name, gate.target_qubits) for name in names]

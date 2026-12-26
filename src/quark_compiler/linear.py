@@ -11,13 +11,17 @@ arXiv:quant-ph/0302002 (2003).
 import heapq
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from quark_compiler.blocks import cnot_cost
 from quark_compiler.circuit import Circuit
-from quark_compiler.gate import Gate, GateType
+from quark_compiler.gate import Gate, GateType, shared_gate
 
 # A row addition: the control and the target of a CNOT.
 _Addition = tuple[int, int]
+
+# Results for up to this many qubits are cached. Larger ones take too much memory.
+_MAX_CACHED_QUBITS = 32
 
 
 def _is_linear(gate: Gate) -> bool:
@@ -94,7 +98,7 @@ def _clear_below_diagonal(rows: list[int], width: int) -> list[_Addition]:
     return additions
 
 
-def _eliminate(rows: list[int], width: int) -> list[_Addition]:
+def _eliminate(rows: Sequence[int], width: int) -> list[_Addition]:
     """Finds row additions that turn an invertible matrix into the identity."""
     rows = list(rows)
     below = _clear_below_diagonal(rows, width)
@@ -106,7 +110,7 @@ def _eliminate(rows: list[int], width: int) -> list[_Addition]:
     return below + [(target, control) for control, target in reversed(above)]
 
 
-def _reduce(rows: list[int]) -> list[_Addition]:
+def _reduce(rows: Sequence[int]) -> list[_Addition]:
     """The shortest list of row additions found that leads to the identity."""
     widths = range(1, len(rows).bit_length() + 1)
     simplified = list(rows)
@@ -116,6 +120,10 @@ def _reduce(rows: list[int]) -> list[_Addition]:
         *(first + _eliminate(simplified, width) for width in widths),
         key=len,
     )
+
+
+# Repeated passes and repetitive circuits lead to the same matrices again.
+_reduce_cached = lru_cache(maxsize=1024)(_reduce)
 
 
 def _resynthesize(gates: Sequence[Gate]) -> list[Gate] | None:
@@ -137,10 +145,11 @@ def _resynthesize(gates: Sequence[Gate]) -> list[Gate] | None:
             while rows[i] != 1 << i:
                 j = rows[i].bit_length() - 1
                 rows[i], rows[j] = rows[j], rows[i]
-                result.append(Gate(GateType.SWAP, (qubits[i], qubits[j])))
+                result.append(shared_gate(GateType.SWAP, (qubits[i], qubits[j])))
     else:
-        for control, target in _reduce(rows):
-            cnot = Gate(GateType.CNOT, (qubits[target],), (qubits[control],))
+        reduce = _reduce_cached if len(rows) <= _MAX_CACHED_QUBITS else _reduce
+        for control, target in reduce(tuple(rows)):
+            cnot = shared_gate(GateType.CNOT, (qubits[target],), (qubits[control],))
             result.append(cnot)
     # These gates undo the section. All of them are self-inverse.
     result.reverse()
@@ -170,24 +179,24 @@ def _split_into_layers(gates: Sequence[Gate]) -> list[_Layer]:
     reached: dict[int, int] = {}
     shared: dict[int, str] = {}
     for position, gate in enumerate(gates):
-        wires = [*gate.all_qubits, *(~clbit for clbit in gate.all_clbits)]
-        bases = {
-            wire: (gate.basis(wire) if wire >= 0 else None) or "" for wire in wires
-        }
+        wires = (gate._facts or gate.facts).wires
         linear = _is_linear(gate)
         number = 0
-        for wire in wires:
-            blocked = (
-                linear and wire in shared and shared[wire] != (bases[wire] or None)
-            )
-            number = max(number, reached.get(wire, 0) + blocked)
+        for wire, basis in wires:
+            start = reached.get(wire, 0)
+            if linear:
+                other = shared.get(wire)
+                if other is not None and (not basis or other != basis):
+                    start += 1
+            if start > number:
+                number = start
         while number >= len(layers):
             layers.append(_Layer())
-        for wire in wires:
+        for wire, basis in wires:
             if number > reached.get(wire, 0):
                 shared.pop(wire, None)
             reached[wire] = number
-            if not linear and shared.setdefault(wire, bases[wire]) != bases[wire]:
+            if not linear and shared.setdefault(wire, basis) != basis:
                 shared[wire] = ""
         (layers[number].linear if linear else layers[number].others).append(position)
     return layers
@@ -206,28 +215,31 @@ def _connected(positions: Iterable[int], gates: Sequence[Gate]) -> list[list[int
 
     positions = list(positions)
     for position in positions:
-        a, b = gates[position].all_qubits
+        a, b = gates[position].facts.qubits
         parents[root(a)] = root(b)
     groups: dict[int, list[int]] = {}
     for position in positions:
-        groups.setdefault(root(min(gates[position].all_qubits)), []).append(position)
+        groups.setdefault(root(gates[position].facts.qubits[0]), []).append(position)
     return list(groups.values())
 
 
 def _restore_order(chunks: Sequence[tuple[int, Sequence[Gate]]]) -> list[Gate]:
     """Sorts chunks of gates by position without reordering gates on any wire."""
-    followers: list[set[int]] = [set() for _ in chunks]
+    followers: list[list[int]] = [[] for _ in chunks]
     waiting = [0] * len(chunks)
     last: dict[int, int] = {}
     for i, (_, gates) in enumerate(chunks):
-        wires = {q for gate in gates for q in gate.all_qubits}
-        wires |= {~clbit for gate in gates for clbit in gate.all_clbits}
-        for wire in wires:
-            previous = last.get(wire)
-            if previous is not None and i not in followers[previous]:
-                followers[previous].add(i)
-                waiting[i] += 1
-            last[wire] = i
+        for gate in gates:
+            for wire, _ in (gate._facts or gate.facts).wires:
+                previous = last.get(wire, i)
+                if previous == i:
+                    last[wire] = i
+                    continue
+                last[wire] = i
+                # Followers are added in order, so a repeated one is the last.
+                if not followers[previous] or followers[previous][-1] != i:
+                    followers[previous].append(i)
+                    waiting[i] += 1
     ready = [(chunks[i][0], i) for i, count in enumerate(waiting) if count == 0]
     heapq.heapify(ready)
     result: list[Gate] = []
@@ -260,19 +272,33 @@ class LinearSectionPass:
     def optimize(self, circuit: Circuit) -> Circuit:
         """Applies the pass and returns a new, equivalent circuit."""
         gates = circuit.gates
+        layers = _split_into_layers(gates)
+        # The sections in every layer, and shorter gates for some of them. A single
+        # gate cannot get shorter.
+        sections: list[list[list[int]]] = []
+        shorter: dict[int, list[Gate]] = {}
+        for layer in layers:
+            linear = layer.linear
+            connected = _connected(linear, gates) if len(linear) > 1 else [linear]
+            sections.append(connected)
+            for section in connected:
+                if len(section) > 1:
+                    new = self._shorten([gates[position] for position in section])
+                    if new is not None:
+                        shorter[section[0]] = new
+        if not shorter:
+            return circuit._with_valid_gates(list(gates))
         chunks: list[tuple[int, Sequence[Gate]]] = []
-        improved = False
-        for layer in _split_into_layers(gates):
-            for section in _connected(layer.linear, gates):
-                old = [gates[position] for position in section]
-                new = self._shorten(old)
-                if new is None:
-                    chunks.extend(zip(section, ([gate] for gate in old), strict=True))
+        for layer, connected in zip(layers, sections, strict=True):
+            for section in connected:
+                if section and section[0] in shorter:
+                    chunks.append((section[0], shorter[section[0]]))
                 else:
-                    chunks.append((section[0], new))
-                    improved = True
-            chunks.extend((position, [gates[position]]) for position in layer.others)
-        return circuit.with_gates(_restore_order(chunks) if improved else gates)
+                    chunks.extend(
+                        (position, (gates[position],)) for position in section
+                    )
+            chunks.extend((position, (gates[position],)) for position in layer.others)
+        return circuit._with_valid_gates(_restore_order(chunks))
 
     def _shorten(self, gates: Sequence[Gate]) -> list[Gate] | None:
         """Finds a cheaper circuit for a connected section, or returns None."""

@@ -10,6 +10,8 @@ import math
 import operator
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import NamedTuple
 
 ANGLE_TOLERANCE = 1e-10
 
@@ -35,6 +37,10 @@ class GateType(enum.Enum):
     RESET = "RESET"
     BARRIER = "BARRIER"
     IF = "IF"
+
+    # Members are singletons. The default hashes their name in Python code, which is
+    # slow for something that is looked up for every gate.
+    __hash__ = object.__hash__
 
 
 @dataclass(frozen=True)
@@ -112,7 +118,7 @@ def _as_qubits(qubits: object, role: str) -> tuple[int, ...]:
     if isinstance(qubits, str) or not hasattr(qubits, "__iter__"):
         raise TypeError(f"{role} qubits must be a tuple of integers, got {qubits!r}")
     result = tuple(operator.index(q) for q in qubits)  # ty: ignore[not-iterable]
-    if any(q < 0 for q in result):
+    if result and min(result) < 0:
         raise ValueError(f"Qubit indices must be non-negative, got {result}")
     return result
 
@@ -145,6 +151,27 @@ class Condition:
         object.__setattr__(self, "value", value)
 
 
+class GateFacts(NamedTuple):
+    """Derived properties of a gate that passes need again and again.
+
+    Attributes:
+        is_identity: See `Gate.is_identity`.
+        site: See `Gate.site`.
+        qubits: All qubits.
+        bases: The basis on each of the qubits, see `Gate.basis`.
+        wires: The qubits, and every classical bit c as ~c, each with its basis or
+            "" if there is none.
+        is_single: Whether this is an uncontrolled, unitary single-qubit gate.
+    """
+
+    is_identity: bool
+    site: tuple | None
+    qubits: tuple[int, ...]
+    bases: tuple[str | None, ...]
+    wires: tuple[tuple[int, str], ...]
+    is_single: bool
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Gate:
     """A single, immutable operation in a circuit.
@@ -173,6 +200,7 @@ class Gate:
     condition: Condition | None = None
     body: "Gate | None" = None
     all_qubits: frozenset[int] = field(init=False, compare=False)
+    _facts: GateFacts | None = field(default=None, init=False, compare=False)
 
     def __post_init__(self) -> None:
         """Normalizes and validates the fields."""
@@ -234,6 +262,27 @@ class Gate:
     def spec(self) -> GateSpec:
         """The static properties of this gate's type."""
         return SPECS[self.gate_type]
+
+    @property
+    def facts(self) -> GateFacts:
+        """Derived properties, which are computed once per gate object."""
+        facts = self._facts
+        if facts is None:
+            qubits = tuple(self.all_qubits)
+            bases = tuple(self.basis(qubit) for qubit in qubits)
+            facts = GateFacts(
+                self.is_identity,
+                self.site,
+                qubits,
+                bases,
+                (
+                    *((q, basis or "") for q, basis in zip(qubits, bases, strict=True)),
+                    *((~clbit, "") for clbit in self.all_clbits),
+                ),
+                self.is_unitary and len(qubits) == 1,
+            )
+            object.__setattr__(self, "_facts", facts)
+        return facts
 
     @property
     def controls(self) -> tuple[int, ...]:
@@ -459,11 +508,11 @@ class Gate:
             gate_type = GateType.CU1
         else:
             gate_type = _ROTATION_FOR_AXIS[self.spec.axis or ""]
-        merged = Gate(
+        merged = shared_gate(
             gate_type,
             self.target_qubits,
             self.controls,
-            angle=math.fmod(mine + theirs, self.period),
+            math.fmod(mine + theirs, self.period),
         )
         return () if merged.is_identity else (merged,)
 
@@ -502,3 +551,22 @@ class Gate:
         if self.clbit is not None:
             parts.append(f"clbit={self.clbit}")
         return f"Gate({', '.join(parts)})"
+
+
+_cached_gate = lru_cache(maxsize=1 << 14)(Gate)
+
+
+def shared_gate(
+    gate_type: GateType,
+    targets: tuple[int, ...],
+    controls: tuple[int, ...] = (),
+    angle: float | None = None,
+) -> Gate:
+    """Like `Gate`, but returns the same object for the same recent arguments.
+
+    Large circuits repeat a small number of different gates. Sharing them saves
+    memory, validation and the computation of `Gate.facts`.
+    """
+    if angle == 0:  # The cache cannot tell 0.0 from -0.0.
+        return Gate(gate_type, targets, controls, angle)
+    return _cached_gate(gate_type, targets, controls, angle)

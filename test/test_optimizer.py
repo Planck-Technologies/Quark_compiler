@@ -10,6 +10,7 @@ from quark_compiler.optimizer import (
     GateCancellationPass,
     HadamardConjugationPass,
     NamedGatePass,
+    Pass,
     PassManager,
 )
 from quark_compiler.pipeline import optimize
@@ -406,3 +407,25 @@ def test_pipeline_repeats_and_cancels() -> None:
     # The X only cancels once H Z H has been rewritten to X.
     x = Gate(GateType.X, (0,))
     assert optimize(Circuit(1, gates=[h, z, h, x])).gates == ()
+
+
+def test_pass_manager_stops_when_every_pass_is_done() -> None:
+    """Passes that already returned their input are not run again."""
+    calls: list[str] = []
+
+    class Recorder:
+        """Cancels gates or does nothing, and counts its calls."""
+
+        def __init__(self, name: str, inner: Pass | None = None) -> None:
+            """Wraps an optional pass."""
+            self.name, self.inner = name, inner
+
+        def optimize(self, circuit: Circuit) -> Circuit:
+            """Applies the wrapped pass."""
+            calls.append(self.name)
+            return self.inner.optimize(circuit) if self.inner else circuit
+
+    circuit = Circuit(1, gates=[Gate(GateType.H, (0,))] * 2)
+    passes = [Recorder("cancel", GateCancellationPass()), Recorder("nothing")]
+    assert len(PassManager(passes, repeat=True).optimize(circuit)) == 0
+    assert calls == ["cancel", "nothing", "cancel"]
